@@ -7,6 +7,7 @@
 ## v1.2.1 (2026-12-02)
 
 ### 修复（Bug Fixes）
+- **收紧 `Stop` 确认灯识别防止说明文误触发**：更新 [hooks/antigravity-led-hook.py](hooks/antigravity-led-hook.py)，过滤状态图例/Markdown 列表及表格行并收紧匹配短语，避免展示说明文字时误亮黄色 `?`。
 - **修复旋钮单格双跳（直接从高滑到低）**：将 [Sources/YogoAIBridge/main.swift](Sources/YogoAIBridge/main.swift) 的滑块调节主路径改为**幂等 `AXValue` 绝对设值优先 + `10ms` 步进早退轮询（最多 `120ms`）**；一旦调用 `AXIncrement` / `AXDecrement` 返回成功，禁止再补发相对方向键 `ArrowKey`，彻底消除 Electron 延迟刷新导致的 `+2` 双跳。
 - **消除首次弹菜单 `~1.2s` 回退**：放开 `findReasoningSliderFast` 的节点预算至完整 `maxNodes` 并按「当前聚焦窗口优先 → 其他窗口」顺序遍历，避免节点上限过小遗漏滑块后回退到全树扫描。
 - **手感微调**：将默认 `rotaryDebounceMs` 从 `60ms` 调优至 `95ms`。
