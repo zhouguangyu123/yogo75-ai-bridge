@@ -38,7 +38,10 @@
 ### 环境要求
 - macOS 13+（Apple Silicon / Intel 均可）
 - Xcode Command Line Tools（系统自带 `swiftc`，未安装可执行 `xcode-select --install`）
-- ATK YOGO 75 PRO 有线连接（`VID=0x373B`, `PID=0x119B`）
+- **ATK YOGO 75 PRO 连接模式**：
+  - **有线 USB**（`VID=0x373B`, `PID=0x119B`, 64B HID）：旋钮/侧键 + `6×6` 点阵屏全面支持
+  - **2.4G 无线接收器**（`VID=0x373B`, `PID=0x11FF`, 32B HID）：旋钮/侧键 + `6×6` 点阵屏无线同步全面支持（需插入 2.4G 接收器）
+  - **蓝牙 BLE**（`ATK Yogo75 Pro-1`）：仅支持旋钮与侧键映射；蓝牙固件未开放 `0xFF60` 厂商灯效通道，无法通过无线变更点阵屏
 
 ### 一键编译安装
 ```bash
