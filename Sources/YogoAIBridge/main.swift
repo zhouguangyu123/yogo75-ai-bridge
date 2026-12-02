@@ -105,7 +105,7 @@ private struct BridgeRules: Codable {
         topAction: "voice",
         bottomAction: "smart_send_or_stop",
         nonTargetSideKeyRestore: true,
-        rotaryDebounceMs: 60,
+        rotaryDebounceMs: 95,
         menuOpenDelayMs: 130,
         menuOpenGuardMs: 280,
         autoClosePopoverMs: 1500,
@@ -537,7 +537,7 @@ private final class AIActionController {
         return refreshed
     }
 
-    private func findReasoningSliderFast(pid: pid_t, maxDepth: Int, maxNodes: Int = 800) -> (slider: AXNodeInfo?, visited: Int) {
+    private func findReasoningSliderFast(pid: pid_t, maxDepth: Int, maxNodes: Int = 12000) -> (slider: AXNodeInfo?, visited: Int) {
         let appEl = AXUIElementCreateApplication(pid)
         if !axEnabledPIDs.contains(pid) {
             enableElectronAX(appEl)
@@ -547,9 +547,13 @@ private final class AIActionController {
         var roots: [AXUIElement] = []
         if let focusedWin = axAttr(appEl, kAXFocusedWindowAttribute) {
             roots.append(focusedWin as! AXUIElement)
-        } else if let wins = axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement], let first = wins.first {
-            roots.append(first)
-        } else {
+        }
+        if let wins = axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement] {
+            for w in wins where !roots.contains(where: { CFEqual($0, w) }) {
+                roots.append(w)
+            }
+        }
+        if roots.isEmpty {
             roots.append(appEl)
         }
 
@@ -612,7 +616,7 @@ private final class AIActionController {
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             let stillOpen = self.liveCachedSlider(pid: pid) != nil ||
-                self.findReasoningSliderFast(pid: pid, maxDepth: rules.maxDepth, maxNodes: 800).slider != nil
+                self.findReasoningSliderFast(pid: pid, maxDepth: rules.maxDepth, maxNodes: rules.maxNodes).slider != nil
             if stillOpen {
                 self.cachedSliderByPID.removeValue(forKey: pid)
                 postKeyCombo(keyCode: CGKeyCode(kVK_Escape), flags: [])
@@ -875,59 +879,52 @@ private final class AIActionController {
         }
 
         var methodUsed = "none"
+        var axActionDispatched = false
         var afterVal = readSliderDouble(el)
         let stepsNeeded = Int(abs(targetVal - roundedCur))
         let actionName = (targetVal > roundedCur ? kAXIncrementAction : kAXDecrementAction) as CFString
         let stepLabel = targetVal > roundedCur ? "AXIncrement" : "AXDecrement"
 
-        if stepsNeeded > 1 {
-            // Multi-step coalesced tick: try direct AXValue first, then step loop.
-            if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: targetVal)) == .success {
-                Thread.sleep(forTimeInterval: 0.015)
-                afterVal = readSliderDouble(el)
-                if let av = afterVal, round(av) == targetVal {
-                    methodUsed = "AXValue"
-                }
+        func pollUntilTarget(maxMs: Int = 120, stepMs: Int = 10) -> Double? {
+            var latest = readSliderDouble(el)
+            if let v = latest, round(v) == targetVal { return v }
+            let iters = max(1, maxMs / stepMs)
+            for _ in 0..<iters {
+                Thread.sleep(forTimeInterval: Double(stepMs) / 1000.0)
+                latest = readSliderDouble(el)
+                if let v = latest, round(v) == targetVal { return v }
             }
-            if methodUsed == "none" {
-                var okCount = 0
-                for _ in 0..<stepsNeeded {
-                    if AXUIElementPerformAction(el, actionName) == .success {
-                        okCount += 1
-                        Thread.sleep(forTimeInterval: 0.015)
-                    }
-                }
-                if okCount > 0 {
-                    afterVal = readSliderDouble(el)
-                    if let av = afterVal, round(av) != roundedCur {
-                        methodUsed = "\(stepLabel)x\(okCount)"
-                    }
-                }
-            }
-        } else {
-            // 1. Single step: AXIncrement / AXDecrement
-            if AXUIElementPerformAction(el, actionName) == .success {
-                Thread.sleep(forTimeInterval: 0.015)
-                afterVal = readSliderDouble(el)
-                if let av = afterVal, round(av) == targetVal {
-                    methodUsed = stepLabel
-                }
-            }
+            return latest
+        }
 
-            // 2. AXValue direct set
-            if methodUsed == "none" {
-                if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: targetVal)) == .success {
-                    Thread.sleep(forTimeInterval: 0.02)
-                    afterVal = readSliderDouble(el)
-                    if let av = afterVal, round(av) == targetVal {
-                        methodUsed = "AXValue"
-                    }
-                }
+        // 1. Primary (idempotent): set absolute AXValue directly so there is zero double-jump risk
+        if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: targetVal)) == .success {
+            afterVal = pollUntilTarget(maxMs: 120, stepMs: 10)
+            if let av = afterVal, round(av) == targetVal {
+                methodUsed = "AXValue"
             }
         }
 
-        // 3. Focus slider + Left/Right arrow key
+        // 2. Secondary: AXIncrement / AXDecrement (never fall through to relative ArrowKey once dispatched)
         if methodUsed == "none" {
+            var okCount = 0
+            for idx in 0..<stepsNeeded {
+                if AXUIElementPerformAction(el, actionName) == .success {
+                    okCount += 1
+                    axActionDispatched = true
+                    if idx + 1 < stepsNeeded {
+                        Thread.sleep(forTimeInterval: 0.015)
+                    }
+                }
+            }
+            if axActionDispatched {
+                afterVal = pollUntilTarget(maxMs: 120, stepMs: 10)
+                methodUsed = stepsNeeded > 1 ? "\(stepLabel)x\(okCount)" : stepLabel
+            }
+        }
+
+        // 3. Focus slider + Left/Right arrow key (only if both AXValue and AXIncrement/AXDecrement failed)
+        if methodUsed == "none" && !axActionDispatched {
             _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             Thread.sleep(forTimeInterval: 0.02)
             postKeyCombo(keyCode: delta > 0 ? CGKeyCode(kVK_RightArrow) : CGKeyCode(kVK_LeftArrow), flags: [])
@@ -939,7 +936,7 @@ private final class AIActionController {
         }
 
         // 4. Proportional track mouse click fallback
-        if methodUsed == "none" && rules.useMouseClickFallback {
+        if methodUsed == "none" && !axActionDispatched && rules.useMouseClickFallback {
             let ratio = (targetVal - minVal) / max(1.0, maxVal - minVal)
             let usableW = max(10.0, slider.frame.width - 20.0)
             let clickX = slider.frame.minX + 10.0 + usableW * ratio
@@ -974,7 +971,7 @@ private final class AIActionController {
         let delaySec = Double(rules.menuOpenDelayMs) / 1000.0
         axQueue.asyncAfter(deadline: .now() + delaySec) { [weak self] in
             guard let self = self else { return }
-            let hit = self.findReasoningSliderFast(pid: pid, maxDepth: rules.maxDepth, maxNodes: 800)
+            let hit = self.findReasoningSliderFast(pid: pid, maxDepth: rules.maxDepth, maxNodes: rules.maxNodes)
             if let slider = hit.slider {
                 self.menuOpenInFlightByPID.remove(pid)
                 let totalDelta = self.pendingDeltaByPID.removeValue(forKey: pid) ?? 0
@@ -1043,7 +1040,7 @@ private final class AIActionController {
         }
 
         // Fast path 3: popover open but not cached yet (lightweight reverse-DFS)
-        let fast = findReasoningSliderFast(pid: pid, maxDepth: rules.maxDepth, maxNodes: 800)
+        let fast = findReasoningSliderFast(pid: pid, maxDepth: rules.maxDepth, maxNodes: rules.maxNodes)
         if let slider = fast.slider {
             cachedSliderByPID[pid] = slider
             let res = stepAXSlider(slider, delta: delta, composerBtn: nil, pid: pid, kind: kind, rules: rules, startTime: t0, source: "fast(\(fast.visited))")
