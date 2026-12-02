@@ -105,9 +105,9 @@ private struct BridgeRules: Codable {
         topAction: "voice",
         bottomAction: "smart_send_or_stop",
         nonTargetSideKeyRestore: true,
-        rotaryDebounceMs: 220,
-        menuOpenDelayMs: 260,
-        menuOpenGuardMs: 550,
+        rotaryDebounceMs: 60,
+        menuOpenDelayMs: 130,
+        menuOpenGuardMs: 280,
         autoClosePopoverMs: 1500,
         maxDepth: 65,
         maxNodes: 12000,
@@ -483,6 +483,123 @@ private final class AIActionController {
     private var lastKnownTierByPID: [pid_t: Int] = [:]
     private var lastMenuOpenAttempt: CFAbsoluteTime = 0
     private var autoCloseWorkItem: DispatchWorkItem?
+    private var cachedSliderByPID: [pid_t: AXNodeInfo] = [:]
+    private var axEnabledPIDs: Set<pid_t> = []
+    private var menuOpenInFlightByPID: Set<pid_t> = []
+    private var pendingDeltaByPID: [pid_t: Int] = [:]
+
+    private static let sliderNonContainerRoles: Set<String> = [
+        kAXStaticTextRole as String,
+        kAXImageRole as String,
+        kAXButtonRole as String,
+        kAXCheckBoxRole as String,
+        kAXRadioButtonRole as String,
+        kAXTextFieldRole as String,
+        kAXTextAreaRole as String,
+        kAXScrollBarRole as String,
+        kAXMenuItemRole as String,
+        "AXHeading",
+        "AXLink",
+        "AXSplitter"
+    ]
+
+    private func liveCachedSlider(pid: pid_t) -> AXNodeInfo? {
+        guard let cached = cachedSliderByPID[pid] else { return nil }
+        let el = cached.element
+        guard axString(el, kAXRoleAttribute) == (kAXSliderRole as String),
+              axBool(el, kAXEnabledAttribute, default: false),
+              readSliderDouble(el) != nil else {
+            cachedSliderByPID.removeValue(forKey: pid)
+            return nil
+        }
+        let sz = axSize(el, kAXSizeAttribute)
+        guard sz.width >= 40 && sz.height >= 8 else {
+            cachedSliderByPID.removeValue(forKey: pid)
+            return nil
+        }
+        let pos = axPoint(el, kAXPositionAttribute)
+        let refreshed = AXNodeInfo(
+            element: el,
+            role: cached.role,
+            subrole: cached.subrole,
+            roleDesc: cached.roleDesc,
+            title: cached.title,
+            desc: cached.desc,
+            value: cached.value,
+            combinedLabel: cached.combinedLabel,
+            enabled: true,
+            selected: cached.selected,
+            markChar: cached.markChar,
+            frame: CGRect(origin: pos, size: sz),
+            actions: cached.actions
+        )
+        cachedSliderByPID[pid] = refreshed
+        return refreshed
+    }
+
+    private func findReasoningSliderFast(pid: pid_t, maxDepth: Int, maxNodes: Int = 800) -> (slider: AXNodeInfo?, visited: Int) {
+        let appEl = AXUIElementCreateApplication(pid)
+        if !axEnabledPIDs.contains(pid) {
+            enableElectronAX(appEl)
+            axEnabledPIDs.insert(pid)
+        }
+
+        var roots: [AXUIElement] = []
+        if let focusedWin = axAttr(appEl, kAXFocusedWindowAttribute) {
+            roots.append(focusedWin as! AXUIElement)
+        } else if let wins = axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement], let first = wins.first {
+            roots.append(first)
+        } else {
+            roots.append(appEl)
+        }
+
+        var stack: [(AXUIElement, Int)] = roots.reversed().map { ($0, 0) }
+        var visited = 0
+        let sliderRole = kAXSliderRole as String
+
+        while let (el, depth) = stack.popLast() {
+            if visited >= maxNodes { break }
+            visited += 1
+
+            let role = axString(el, kAXRoleAttribute)
+            if role == sliderRole {
+                let enabled = axBool(el, kAXEnabledAttribute, default: false)
+                let pos = axPoint(el, kAXPositionAttribute)
+                let sz = axSize(el, kAXSizeAttribute)
+                let frame = CGRect(origin: pos, size: sz)
+                if enabled && frame.width >= 40 && frame.height >= 8 {
+                    let title = axString(el, kAXTitleAttribute)
+                    let desc = axString(el, kAXDescriptionAttribute)
+                    let value = axString(el, kAXValueAttribute)
+                    let combined = [title, desc, value].filter { !$0.isEmpty }.joined(separator: " ")
+                    let info = AXNodeInfo(
+                        element: el,
+                        role: role,
+                        subrole: "",
+                        roleDesc: "",
+                        title: title,
+                        desc: desc,
+                        value: value,
+                        combinedLabel: combined,
+                        enabled: true,
+                        selected: false,
+                        markChar: "",
+                        frame: frame,
+                        actions: []
+                    )
+                    return (info, visited)
+                }
+            }
+
+            if depth < maxDepth && !Self.sliderNonContainerRoles.contains(role),
+               let children = axAttr(el, kAXChildrenAttribute) as? [AXUIElement] {
+                for child in children {
+                    stack.append((child, depth + 1))
+                }
+            }
+        }
+        return (nil, visited)
+    }
 
     private func cancelAutoClose() {
         autoCloseWorkItem?.cancel()
@@ -494,8 +611,10 @@ private final class AIActionController {
         guard rules.autoClosePopoverMs > 0 else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            let scan = collectAXNodes(pid: pid, maxDepth: rules.maxDepth, maxNodes: rules.maxNodes)
-            if self.findReasoningSlider(in: scan.nodes) != nil {
+            let stillOpen = self.liveCachedSlider(pid: pid) != nil ||
+                self.findReasoningSliderFast(pid: pid, maxDepth: rules.maxDepth, maxNodes: 800).slider != nil
+            if stillOpen {
+                self.cachedSliderByPID.removeValue(forKey: pid)
                 postKeyCombo(keyCode: CGKeyCode(kVK_Escape), flags: [])
                 logMsg("Auto-closed reasoning popover via Esc")
             }
@@ -675,6 +794,9 @@ private final class AIActionController {
 
     func toggleModelSelector(pid: pid_t, kind: TargetAppKind) -> String {
         cancelAutoClose()
+        cachedSliderByPID.removeValue(forKey: pid)
+        menuOpenInFlightByPID.remove(pid)
+        pendingDeltaByPID.removeValue(forKey: pid)
         let rules = RulesManager.shared.current()
         switch kind {
         case .antigravity:
@@ -721,7 +843,9 @@ private final class AIActionController {
         composerBtn: AXNodeInfo?,
         pid: pid_t,
         kind: TargetAppKind,
-        rules: BridgeRules
+        rules: BridgeRules,
+        startTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+        source: String = "scan"
     ) -> String {
         let el = slider.element
         var cur = readSliderDouble(el)
@@ -744,31 +868,60 @@ private final class AIActionController {
         if targetVal == roundedCur {
             lastKnownTierByPID[pid] = Int(roundedCur)
             scheduleAutoClose(pid: pid, rules: rules)
-            let msg = "Slider(\(kind.rawValue)): at boundary \(Int(roundedCur)) (min=\(Int(minVal)), max=\(Int(maxVal)))"
+            let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
+            let msg = "Slider(\(kind.rawValue)): at boundary \(Int(roundedCur)) src=\(source) \(elapsedMs)ms (min=\(Int(minVal)), max=\(Int(maxVal)))"
             logMsg(msg)
             return msg
         }
 
         var methodUsed = "none"
         var afterVal = readSliderDouble(el)
+        let stepsNeeded = Int(abs(targetVal - roundedCur))
+        let actionName = (targetVal > roundedCur ? kAXIncrementAction : kAXDecrementAction) as CFString
+        let stepLabel = targetVal > roundedCur ? "AXIncrement" : "AXDecrement"
 
-        // 1. AXIncrement / AXDecrement
-        let actionName = (delta > 0 ? kAXIncrementAction : kAXDecrementAction) as CFString
-        if AXUIElementPerformAction(el, actionName) == .success {
-            Thread.sleep(forTimeInterval: 0.04)
-            afterVal = readSliderDouble(el)
-            if let av = afterVal, round(av) == targetVal {
-                methodUsed = delta > 0 ? "AXIncrement" : "AXDecrement"
-            }
-        }
-
-        // 2. AXValue direct set
-        if methodUsed == "none" {
+        if stepsNeeded > 1 {
+            // Multi-step coalesced tick: try direct AXValue first, then step loop.
             if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: targetVal)) == .success {
-                Thread.sleep(forTimeInterval: 0.04)
+                Thread.sleep(forTimeInterval: 0.015)
                 afterVal = readSliderDouble(el)
                 if let av = afterVal, round(av) == targetVal {
                     methodUsed = "AXValue"
+                }
+            }
+            if methodUsed == "none" {
+                var okCount = 0
+                for _ in 0..<stepsNeeded {
+                    if AXUIElementPerformAction(el, actionName) == .success {
+                        okCount += 1
+                        Thread.sleep(forTimeInterval: 0.015)
+                    }
+                }
+                if okCount > 0 {
+                    afterVal = readSliderDouble(el)
+                    if let av = afterVal, round(av) != roundedCur {
+                        methodUsed = "\(stepLabel)x\(okCount)"
+                    }
+                }
+            }
+        } else {
+            // 1. Single step: AXIncrement / AXDecrement
+            if AXUIElementPerformAction(el, actionName) == .success {
+                Thread.sleep(forTimeInterval: 0.015)
+                afterVal = readSliderDouble(el)
+                if let av = afterVal, round(av) == targetVal {
+                    methodUsed = stepLabel
+                }
+            }
+
+            // 2. AXValue direct set
+            if methodUsed == "none" {
+                if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: targetVal)) == .success {
+                    Thread.sleep(forTimeInterval: 0.02)
+                    afterVal = readSliderDouble(el)
+                    if let av = afterVal, round(av) == targetVal {
+                        methodUsed = "AXValue"
+                    }
                 }
             }
         }
@@ -778,7 +931,7 @@ private final class AIActionController {
             _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             Thread.sleep(forTimeInterval: 0.02)
             postKeyCombo(keyCode: delta > 0 ? CGKeyCode(kVK_RightArrow) : CGKeyCode(kVK_LeftArrow), flags: [])
-            Thread.sleep(forTimeInterval: 0.05)
+            Thread.sleep(forTimeInterval: 0.03)
             afterVal = readSliderDouble(el)
             if let av = afterVal, round(av) == targetVal {
                 methodUsed = "ArrowKey"
@@ -792,26 +945,138 @@ private final class AIActionController {
             let clickX = slider.frame.minX + 10.0 + usableW * ratio
             let clickY = slider.frame.midY
             syntheticMouseClick(at: CGPoint(x: clickX, y: clickY))
-            Thread.sleep(forTimeInterval: 0.05)
+            Thread.sleep(forTimeInterval: 0.03)
             afterVal = readSliderDouble(el)
             methodUsed = "TrackClick(\(Int(clickX)),\(Int(clickY)))"
+        }
+
+        if methodUsed == "none" {
+            cachedSliderByPID.removeValue(forKey: pid)
         }
 
         let finalInt = Int(round(afterVal ?? targetVal))
         lastKnownTierByPID[pid] = finalInt
         scheduleAutoClose(pid: pid, rules: rules)
-        let msg = "Slider(\(kind.rawValue)): \(Int(roundedCur))->\(Int(targetVal)) after=\(afterVal.map { String(Int(round($0))) } ?? "nil") method=\(methodUsed) min=\(Int(minVal)) max=\(Int(maxVal))"
+        let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
+        let msg = "Slider(\(kind.rawValue)): \(Int(roundedCur))->\(Int(targetVal)) after=\(afterVal.map { String(Int(round($0))) } ?? "nil") method=\(methodUsed) src=\(source) \(elapsedMs)ms min=\(Int(minVal)) max=\(Int(maxVal))"
         logMsg(msg)
         return msg
     }
 
+    private func completeAntigravityMenuOpen(
+        pid: pid_t,
+        kind: TargetAppKind,
+        rules: BridgeRules,
+        t0: CFAbsoluteTime,
+        attempt: Int,
+        completion: ((String) -> Void)?
+    ) {
+        let delaySec = Double(rules.menuOpenDelayMs) / 1000.0
+        axQueue.asyncAfter(deadline: .now() + delaySec) { [weak self] in
+            guard let self = self else { return }
+            let hit = self.findReasoningSliderFast(pid: pid, maxDepth: rules.maxDepth, maxNodes: 800)
+            if let slider = hit.slider {
+                self.menuOpenInFlightByPID.remove(pid)
+                let totalDelta = self.pendingDeltaByPID.removeValue(forKey: pid) ?? 0
+                let effectiveDelta = totalDelta == 0 ? 1 : totalDelta
+                self.cachedSliderByPID[pid] = slider
+                let res = self.stepAXSlider(slider, delta: effectiveDelta, composerBtn: nil, pid: pid, kind: kind, rules: rules, startTime: t0, source: "open\(attempt)(\(hit.visited))")
+                completion?(res)
+                return
+            }
+
+            if attempt == 1 {
+                self.completeAntigravityMenuOpen(pid: pid, kind: kind, rules: rules, t0: t0, attempt: 2, completion: completion)
+                return
+            }
+
+            self.menuOpenInFlightByPID.remove(pid)
+            let totalDelta = self.pendingDeltaByPID.removeValue(forKey: pid) ?? 0
+            let effectiveDelta = totalDelta == 0 ? 1 : totalDelta
+            let afterScan = collectAXNodes(pid: pid, maxDepth: rules.maxDepth, maxNodes: rules.maxNodes)
+            let afterComposer = self.findComposerSelectorButton(in: afterScan.nodes)
+
+            if let slider = self.findReasoningSlider(in: afterScan.nodes) {
+                self.cachedSliderByPID[pid] = slider
+                let res = self.stepAXSlider(slider, delta: effectiveDelta, composerBtn: afterComposer, pid: pid, kind: kind, rules: rules, startTime: t0, source: "fallbackScan")
+                completion?(res)
+                return
+            }
+
+            let afterCandidates = self.findVisibleTierItems(in: afterScan.nodes, rules: rules, composerBtn: afterComposer)
+            let afterTiers = Set(afterCandidates.map { $0.tier })
+            if afterTiers.count >= 2 {
+                let res = self.applyTierStep(candidates: afterCandidates, composerBtn: afterComposer, pid: pid, kind: kind, delta: effectiveDelta, rules: rules)
+                completion?(res)
+            } else {
+                let shortLabels = afterScan.nodes
+                    .filter { isPickableTarget($0, allowStaticText: true) && !$0.combinedLabel.isEmpty && $0.combinedLabel.count <= 45 }
+                    .map { "\($0.role):'\($0.combinedLabel)'" }
+                    .prefix(25)
+                let msg = "StepReasoning(\(kind.rawValue)): menu opened but no slider/<2 tiers found (visited=\(afterScan.visited) webArea=\(afterScan.foundWebArea) found=\(afterTiers.sorted())) sample=\(Array(shortLabels))"
+                logMsg(msg)
+                completion?(msg)
+            }
+        }
+    }
+
     func stepReasoningLevel(pid: pid_t, kind: TargetAppKind, delta: Int, completion: ((String) -> Void)? = nil) {
+        let t0 = CFAbsoluteTimeGetCurrent()
         let rules = RulesManager.shared.current()
+
+        // Fast path 1: active cached slider handle (0 tree scans)
+        if let cached = liveCachedSlider(pid: pid) {
+            menuOpenInFlightByPID.remove(pid)
+            let combinedDelta = delta + (pendingDeltaByPID.removeValue(forKey: pid) ?? 0)
+            let res = stepAXSlider(cached, delta: combinedDelta, composerBtn: nil, pid: pid, kind: kind, rules: rules, startTime: t0, source: "cache")
+            completion?(res)
+            return
+        }
+
+        // Fast path 2: menu open already in-flight -> coalesce rapid knob ticks
+        if menuOpenInFlightByPID.contains(pid) {
+            pendingDeltaByPID[pid, default: 0] += delta
+            let msg = "StepReasoning(\(kind.rawValue)): menu open in-flight, queued delta=\(delta) pending=\(pendingDeltaByPID[pid] ?? 0)"
+            logMsg(msg)
+            completion?("queued")
+            return
+        }
+
+        // Fast path 3: popover open but not cached yet (lightweight reverse-DFS)
+        let fast = findReasoningSliderFast(pid: pid, maxDepth: rules.maxDepth, maxNodes: 800)
+        if let slider = fast.slider {
+            cachedSliderByPID[pid] = slider
+            let res = stepAXSlider(slider, delta: delta, composerBtn: nil, pid: pid, kind: kind, rules: rules, startTime: t0, source: "fast(\(fast.visited))")
+            completion?(res)
+            return
+        }
+
+        // Popover closed path
+        if kind == .antigravity {
+            let now = CFAbsoluteTimeGetCurrent()
+            let guardSec = Double(rules.menuOpenGuardMs) / 1000.0
+            if now - lastMenuOpenAttempt < guardSec {
+                pendingDeltaByPID[pid, default: 0] += delta
+                let msg = "StepReasoning(\(kind.rawValue)): menu open guard active, queued delta=\(delta) pending=\(pendingDeltaByPID[pid] ?? 0)"
+                logMsg(msg)
+                completion?("queued")
+                return
+            }
+            lastMenuOpenAttempt = now
+            menuOpenInFlightByPID.insert(pid)
+            pendingDeltaByPID[pid] = delta
+            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_Slash), flags: .maskCommand)
+            completeAntigravityMenuOpen(pid: pid, kind: kind, rules: rules, t0: t0, attempt: 1, completion: completion)
+            return
+        }
+
+        // Codex fallback path: full scan for tier pills/button
         let scan = collectAXNodes(pid: pid, maxDepth: rules.maxDepth, maxNodes: rules.maxNodes)
         let composerBtn = findComposerSelectorButton(in: scan.nodes)
 
         if let slider = findReasoningSlider(in: scan.nodes) {
-            let res = stepAXSlider(slider, delta: delta, composerBtn: composerBtn, pid: pid, kind: kind, rules: rules)
+            cachedSliderByPID[pid] = slider
+            let res = stepAXSlider(slider, delta: delta, composerBtn: composerBtn, pid: pid, kind: kind, rules: rules, startTime: t0, source: "scan")
             completion?(res)
             return
         }
@@ -840,15 +1105,10 @@ private final class AIActionController {
             logMsg("Detected current tier=\(tier) from composer button '\(currentBtn.combinedLabel)'")
         }
 
-        switch kind {
-        case .antigravity:
+        if let btn = findReasoningOrModelButton(in: scan.nodes) {
+            _ = activateElement(btn, label: "OpenReasoningMenu(Codex)", useMouseFallback: rules.useMouseClickFallback)
+        } else {
             postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_Slash), flags: .maskCommand)
-        case .codex:
-            if let btn = findReasoningOrModelButton(in: scan.nodes) {
-                _ = activateElement(btn, label: "OpenReasoningMenu(Codex)", useMouseFallback: rules.useMouseClickFallback)
-            } else {
-                postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_Slash), flags: .maskCommand)
-            }
         }
 
         let delaySec = Double(rules.menuOpenDelayMs) / 1000.0
@@ -858,7 +1118,8 @@ private final class AIActionController {
             let afterComposer = self.findComposerSelectorButton(in: afterScan.nodes)
 
             if let slider = self.findReasoningSlider(in: afterScan.nodes) {
-                let res = self.stepAXSlider(slider, delta: delta, composerBtn: afterComposer, pid: pid, kind: kind, rules: rules)
+                self.cachedSliderByPID[pid] = slider
+                let res = self.stepAXSlider(slider, delta: delta, composerBtn: afterComposer, pid: pid, kind: kind, rules: rules, startTime: t0, source: "codexScan")
                 completion?(res)
                 return
             }
