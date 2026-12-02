@@ -30,6 +30,36 @@ LOG_FILE = os.path.join(LOGS_DIR, "YogoLED.log")
 ANIMATED_STATES = {"running", "confirm", "error"}
 ERROR_REASONS = {"ERROR", "MAX_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"}
 
+CONFIRM_PHRASES = (
+    "请确认",
+    "确认一下",
+    "确认是否",
+    "确认下面",
+    "需要你",
+    "请先",
+    "告诉我",
+    "回我",
+    "回复",
+    "是否同意",
+    "是否需要",
+    "要不要",
+    "可以吗",
+    "好吗",
+    "合适吗",
+    "对上了吗",
+    "请选择",
+    "等你",
+    "权限弹窗",
+    "创建频道",
+    "please confirm",
+    "reply 'continue'",
+    "would you like",
+    "do you want",
+    "should i",
+    "let me know",
+    "awaiting your",
+)
+
 
 def is_daemon_alive() -> bool:
     try:
@@ -53,6 +83,52 @@ def log_line(msg: str) -> None:
             fh.write(f"[{ts}] {msg}\n")
     except OSError:
         pass
+
+
+def detect_waiting_confirmation(transcript_path: str) -> bool:
+    """Return True if the latest model reply is asking/waiting for user confirmation."""
+    if not transcript_path:
+        return False
+    path = os.path.expanduser(transcript_path)
+    if not os.path.isfile(path):
+        return False
+    try:
+        size = os.path.getsize(path)
+        read_bytes = min(size, 40960)
+        with open(path, "rb") as fh:
+            if size > read_bytes:
+                fh.seek(size - read_bytes)
+            chunk = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+
+    latest_model_text = ""
+    for line in reversed(chunk.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get("source") == "MODEL" and obj.get("type") != "GENERIC":
+            content = (obj.get("content") or "").strip()
+            if content:
+                latest_model_text = content
+                break
+
+    if not latest_model_text:
+        return False
+
+    tail = latest_model_text[-450:]
+    tail_lower = tail.lower()
+    if any(p in tail_lower for p in CONFIRM_PHRASES):
+        return True
+
+    non_empty_lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    if non_empty_lines and non_empty_lines[-1].endswith(("？", "?")):
+        return True
+    return False
 
 
 def emit_led(state: str, event: str) -> None:
@@ -106,13 +182,22 @@ def main() -> None:
         err = (payload.get("error") or "").strip()
         if err:
             tool_name = (payload.get("toolCall") or {}).get("name", "")
-            emit_led("error", f"PostToolUse:{tool_name}")
+            if "The user now controls this task space" in err or "Wait for the user to handle" in err:
+                emit_led("confirm", f"PostToolUse:{tool_name}:user_prompt")
+            else:
+                emit_led("error", f"PostToolUse:{tool_name}")
         out = {}
     elif event == "Stop":
         err = (payload.get("error") or "").strip()
         reason = (payload.get("terminationReason") or "").strip()
+        fully_idle = payload.get("fullyIdle", True)
+        transcript_path = payload.get("transcriptPath", "")
         if err or reason in ERROR_REASONS:
             emit_led("error", f"Stop:{reason or 'error'}")
+        elif fully_idle is False:
+            emit_led("running", f"Stop:{reason or 'bg_running'}")
+        elif detect_waiting_confirmation(transcript_path):
+            emit_led("confirm", f"Stop:{reason or 'confirm'}")
         else:
             emit_led("success", f"Stop:{reason or 'ok'}")
         out = {"decision": "stop"}
