@@ -274,28 +274,56 @@ private struct Canvas {
         drawText(text, x: cx, yTop: cyTop, size: fontSize, color: textColor, fontName: "PingFangSC-Semibold", align: .center, alpha: alpha)
     }
 
-    func drawDotMatrixEnclosure(cx: CGFloat, cyTop: CGFloat, size: CGFloat, pixels: [[RGBA]], alpha: Double = 1.0, frameAccent: RGBA = cBlue) {
+    func drawDotMatrixEnclosure(
+        cx: CGFloat,
+        cyTop: CGFloat,
+        size: CGFloat,
+        pixels: [[RGBA]],
+        alpha: Double = 1.0,
+        frameAccent: RGBA = cBlue,
+        showScrews: Bool = false
+    ) {
         if alpha <= 0.005 { return }
-        let pad = size * 0.085
+        let pad = size * 0.095
         let x0 = cx - size * 0.5
         let y0 = cyTop - size * 0.5
-        // Outer glow
-        drawGlowCircle(cx: cx, cyTop: cyTop, radius: size * 0.95, color: frameAccent.withAlpha(0.24 * alpha))
+        let fastSmall = (size < 160)
 
-        // CNC bezel enclosure
+        // Outer glow
+        drawGlowCircle(cx: cx, cyTop: cyTop, radius: size * (fastSmall ? 0.78 : 0.95), color: frameAccent.withAlpha(0.24 * alpha))
+
+        // Smoked acrylic / CNC bezel enclosure
         fillRoundedRect(
             x0, y0, size, size,
-            radius: size * 0.09,
-            fill: RGBA(r: 0.05, g: 0.06, b: 0.09, a: 0.96 * alpha),
-            stroke: frameAccent.withAlpha(0.45 * alpha),
-            lineWidth: max(1.5, size * 0.008)
+            radius: size * 0.085,
+            fill: RGBA(r: 0.07, g: 0.085, b: 0.12, a: 0.96 * alpha),
+            stroke: RGBA.mix(RGBA(r: 0.35, g: 0.42, b: 0.54), frameAccent, 0.45).withAlpha(0.65 * alpha),
+            lineWidth: max(1.2, size * 0.009)
         )
+
+        if showScrews {
+            let sOff = size * 0.075
+            let sR = max(1.3, size * 0.022)
+            let corners = [
+                (x0 + sOff, y0 + sOff),
+                (x0 + size - sOff, y0 + sOff),
+                (x0 + sOff, y0 + size - sOff),
+                (x0 + size - sOff, y0 + size - sOff),
+            ]
+            ctx.saveGState()
+            ctx.setFillColor(RGBA(r: 0.58, g: 0.64, b: 0.74, a: 0.75 * alpha).cgColor)
+            for (sx, sy) in corners {
+                ctx.fillEllipse(in: rectTop(sx - sR, sy - sR, sR * 2, sR * 2))
+            }
+            ctx.restoreGState()
+        }
+
         // Inner dark diffuser recess
         fillRoundedRect(
-            x0 + pad * 0.55, y0 + pad * 0.55, size - pad * 1.1, size - pad * 1.1,
-            radius: size * 0.06,
+            x0 + pad * 0.60, y0 + pad * 0.60, size - pad * 1.20, size - pad * 1.20,
+            radius: size * 0.055,
             fill: RGBA(r: 0.02, g: 0.025, b: 0.04, a: alpha),
-            stroke: RGBA(r: 1, g: 1, b: 1, a: 0.08 * alpha),
+            stroke: RGBA(r: 1, g: 1, b: 1, a: 0.09 * alpha),
             lineWidth: 1.0
         )
 
@@ -309,7 +337,15 @@ private struct Canvas {
                 let p = pixels[row][col]
                 let lum = max(p.r, max(p.g, p.b))
                 if lum > 0.07 {
-                    drawGlowCircle(cx: px, cyTop: py, radius: cell * 1.15, color: p.withAlpha(0.42 * alpha * min(1.0, lum * 1.1)))
+                    if fastSmall {
+                        let hr = cell * 0.72
+                        ctx.saveGState()
+                        ctx.setFillColor(p.withAlpha(0.24 * alpha * min(1.0, lum)).cgColor)
+                        ctx.fillEllipse(in: rectTop(px - hr, py - hr, hr * 2, hr * 2))
+                        ctx.restoreGState()
+                    } else {
+                        drawGlowCircle(cx: px, cyTop: py, radius: cell * 1.15, color: p.withAlpha(0.42 * alpha * min(1.0, lum * 1.1)))
+                    }
                 }
                 // LED body
                 let rRect = rectTop(px - ledRadius, py - ledRadius, ledRadius * 2, ledRadius * 2)
@@ -341,135 +377,177 @@ private struct Canvas {
         alpha: Double = 1.0
     ) {
         if alpha <= 0.005 { return }
-        let kbH = kbW * 0.42
+        let kbH = kbW * 0.375
         let x0 = cx - kbW * 0.5
         let y0 = cyTop - kbH * 0.5
 
         // Underglow
-        drawGlowCircle(cx: cx, cyTop: cyTop + kbH * 0.12, radius: kbW * 0.62, color: accent.withAlpha(0.18 * alpha))
+        drawGlowCircle(cx: cx, cyTop: cyTop + kbH * 0.08, radius: kbW * 0.58, color: accent.withAlpha(0.16 * alpha))
 
-        // Aluminum chassis
+        // Anodized dark aluminum chassis
         fillRoundedRect(
             x0, y0, kbW, kbH,
-            radius: kbW * 0.025,
-            fill: RGBA(r: 0.10, g: 0.11, b: 0.14, a: 0.98 * alpha),
-            stroke: RGBA(r: 0.35, g: 0.42, b: 0.54, a: 0.45 * alpha),
+            radius: kbW * 0.024,
+            fill: RGBA(r: 0.125, g: 0.132, b: 0.155, a: 0.99 * alpha),
+            stroke: RGBA(r: 0.40, g: 0.45, b: 0.55, a: 0.45 * alpha),
             lineWidth: 2.0
         )
-        // Inner key tray
-        let pad = kbW * 0.026
+
+        // Recessed keyboard tray
+        let pad = kbW * 0.024
         let trayW = kbW - pad * 2
         let trayH = kbH - pad * 2
         fillRoundedRect(
             x0 + pad, y0 + pad, trayW, trayH,
-            radius: kbW * 0.015,
-            fill: RGBA(r: 0.055, g: 0.06, b: 0.08, a: alpha),
+            radius: kbW * 0.014,
+            fill: RGBA(r: 0.045, g: 0.055, b: 0.082, a: alpha),
             stroke: RGBA(r: 1, g: 1, b: 1, a: 0.06 * alpha),
             lineWidth: 1.0
         )
 
-        // Left 60%/75% keycaps grid (15 cols x 6 rows minus right control column)
-        let rightZoneW = trayW * 0.135
-        let mainW = trayW - rightZoneW - pad * 0.6
+        // Left 75% keycaps zone (85.5% of tray width, 6 rows x 16.0 units)
+        let rightGap = kbW * 0.016
+        let rightZoneW = trayW * 0.122
+        let mainW = trayW - rightZoneW - rightGap
         let rows = 6
-        let gap = kbW * 0.0045
+        let gap = kbW * 0.0042
         let keyH = (trayH - gap * CGFloat(rows - 1)) / CGFloat(rows)
 
-        // Row widths in units (total 14u per row)
-        let rowUnits: [[(Double, RGBA)]] = [
-            [(1, cWhite), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, accent)],
-            [(1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1.0, cMuted)],
-            [(1.4, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (0.6, cMuted)],
-            [(1.7, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1.3, cMuted)],
-            [(2.1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1, cMuted), (1.9, accent)],
-            [(1.25, cMuted), (1.25, cMuted), (1.25, cMuted), (5.5, cMuted), (1.25, cMuted), (1.25, cMuted), (1.1, cMuted), (1.15, cMuted)],
+        // Blue backlight spill under the main keycap matrix (like real YOGO 75 PRO photo)
+        fillRoundedRect(
+            x0 + pad + kbW * 0.006, y0 + pad + kbW * 0.006,
+            mainW - kbW * 0.012, trayH - kbW * 0.012,
+            radius: kbW * 0.010,
+            fill: RGBA(r: 0.00, g: 0.48, b: 1.00, a: 0.20 * alpha)
+        )
+
+        // Real ATK YOGO 75 PRO 6-row keycap layout (16.0u each row, flush right on del/home/end/pgup/pgdn/right)
+        let rowUnits: [[Double]] = [
+            [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],                       // esc, f1..f12, prt, ins, del
+            [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2.0, 1],                        // ` 1..0 - = backspace home
+            [1.5, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.5, 1],                      // tab Q..P [ ] \ end
+            [1.75, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2.25, 1],                       // caps A..L ; ' enter pgup
+            [2.25, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.75, 1, 1],                       // lshift Z../ rshift up pgdn
+            [1.25, 1.25, 1.25, 6.25, 1, 1, 1, 1, 1, 1],                             // ctrl opt cmd space cmd fn opt left down right
         ]
 
+        let unitW = (mainW - gap * 15.0) / 16.0
         for (rIdx, row) in rowUnits.enumerated() {
-            let totalUnits = row.reduce(0.0) { $0 + $1.0 }
-            let availW = mainW - gap * CGFloat(row.count - 1)
-            let unitW = availW / CGFloat(totalUnits)
             var curX = x0 + pad
             let curY = y0 + pad + CGFloat(rIdx) * (keyH + gap)
-            for (u, tint) in row {
-                let kw = CGFloat(u) * unitW
-                let isAccent = (tint.r != cMuted.r || tint.g != cMuted.g)
-                let fillC = isAccent
-                    ? RGBA.mix(RGBA(r: 0.14, g: 0.16, b: 0.21), accent, 0.28).withAlpha(alpha)
-                    : RGBA(r: 0.13, g: 0.145, b: 0.185, a: alpha)
+            for u in row {
+                let kw = CGFloat(u) * unitW + CGFloat(max(0.0, u - 1.0)) * gap
+                // Subtle blue underglow shadow strip at bottom of keycap
+                fillRoundedRect(
+                    curX + 1, curY + 2, kw - 2, keyH,
+                    radius: kbW * 0.0045,
+                    fill: RGBA(r: 0.0, g: 0.48, b: 1.0, a: 0.18 * alpha)
+                )
+                // Dark matte keycap
                 fillRoundedRect(
                     curX, curY, kw, keyH,
                     radius: kbW * 0.0045,
-                    fill: fillC,
-                    stroke: RGBA(r: 1, g: 1, b: 1, a: (isAccent ? 0.22 : 0.09) * alpha),
+                    fill: RGBA(r: 0.155, g: 0.165, b: 0.195, a: alpha),
+                    stroke: RGBA(r: 0.45, g: 0.52, b: 0.65, a: 0.18 * alpha),
                     lineWidth: 1.0
                 )
                 curX += kw + gap
             }
         }
 
-        // Right control cluster:
-        // Top: Rotary Knob | Middle: 2 side keys | Bottom: 6x6 Dot-Matrix Display
-        let rx0 = x0 + pad + mainW + pad * 0.6
+        // Right Control Column (1:1 real photo top-to-bottom):
+        // [TOP] 6x6 Dot-Matrix Display -> [MIDDLE] Rotary Knob -> [LOWER] Light-Gray + Dark-Dot Side Buttons -> YOGO 75
+        let rx0 = x0 + pad + mainW + rightGap
         let rcx = rx0 + rightZoneW * 0.5
 
-        // 1. Rotary Knob (top right)
-        let knobCy = y0 + pad + keyH * 0.92
-        let knobR = min(rightZoneW * 0.36, keyH * 0.85)
+        // 1. TOP-RIGHT: 6x6 Dot-Matrix Display (Rows 0-1)
+        let dmSize = min(rightZoneW * 0.96, keyH * 2.08 + gap)
+        let dmCy = y0 + pad + dmSize * 0.50
+        drawDotMatrixEnclosure(
+            cx: rcx,
+            cyTop: dmCy,
+            size: dmSize,
+            pixels: pixels,
+            alpha: alpha,
+            frameAccent: accent,
+            showScrews: true
+        )
+
+        // 2. MIDDLE-RIGHT: Recessed Circular Well + Metallic Rotary Knob (Rows 2-3)
+        let knobCy = dmCy + dmSize * 0.5 + gap * 2.2 + keyH * 0.86
+        let wellR = min(rightZoneW * 0.38, keyH * 0.84)
+        let knobR = wellR * 0.70
         if knobHighlight > 0.05 {
-            drawGlowCircle(cx: rcx, cyTop: knobCy, radius: knobR * 2.4, color: accent.withAlpha(0.55 * knobHighlight * alpha))
+            drawGlowCircle(cx: rcx, cyTop: knobCy, radius: wellR * 2.4, color: accent.withAlpha(0.55 * knobHighlight * alpha))
         }
-        let knobRect = rectTop(rcx - knobR, knobCy - knobR, knobR * 2, knobR * 2)
         ctx.saveGState()
-        ctx.setFillColor(RGBA(r: 0.18, g: 0.20, b: 0.25, a: alpha).cgColor)
+        // Outer recessed well
+        let wellRect = rectTop(rcx - wellR, knobCy - wellR, wellR * 2, wellR * 2)
+        ctx.setFillColor(RGBA(r: 0.05, g: 0.055, b: 0.075, a: alpha).cgColor)
+        ctx.fillEllipse(in: wellRect)
+        ctx.setStrokeColor(RGBA.mix(RGBA(r: 0.35, g: 0.40, b: 0.48), accent, knobHighlight).withAlpha((0.45 + 0.50 * knobHighlight) * alpha).cgColor)
+        ctx.setLineWidth(knobHighlight > 0.2 ? 2.6 : 1.3)
+        ctx.strokeEllipse(in: wellRect)
+        // Inner dark anodized knob cylinder
+        let knobRect = rectTop(rcx - knobR, knobCy - knobR, knobR * 2, knobR * 2)
+        ctx.setFillColor(RGBA(r: 0.16, g: 0.17, b: 0.21, a: alpha).cgColor)
         ctx.fillEllipse(in: knobRect)
-        ctx.setStrokeColor(RGBA.mix(RGBA(r: 0.5, g: 0.55, b: 0.65), accent, knobHighlight).withAlpha(alpha).cgColor)
-        ctx.setLineWidth(knobHighlight > 0.2 ? 3.0 : 1.8)
+        ctx.setStrokeColor(RGBA.mix(RGBA(r: 0.45, g: 0.50, b: 0.60), accent, knobHighlight).withAlpha(alpha).cgColor)
+        ctx.setLineWidth(1.5)
         ctx.strokeEllipse(in: knobRect)
-        // Indicator notch
-        let notchX = rcx + CGFloat(cos(knobAngle)) * knobR * 0.62
-        let notchY = knobCy + CGFloat(sin(knobAngle)) * knobR * 0.62
-        let nR = knobR * 0.14
+        // Indicator dot
+        let notchX = rcx + CGFloat(cos(knobAngle)) * knobR * 0.58
+        let notchY = knobCy + CGFloat(sin(knobAngle)) * knobR * 0.58
+        let nR = max(1.8, knobR * 0.14)
         ctx.setFillColor(RGBA.mix(cWhite, accent, knobHighlight).withAlpha(alpha).cgColor)
         ctx.fillEllipse(in: rectTop(notchX - nR, notchY - nR, nR * 2, nR * 2))
         ctx.restoreGState()
 
-        // 2. Right side keys (top + bottom) right beside/under knob
-        let skW = rightZoneW * 0.44
-        let skH = keyH * 0.88
-        let sk1Y = knobCy + knobR + gap * 2.2
-        let sk2Y = sk1Y + skH + gap * 1.8
-        let sideKeyX = rcx - rightZoneW * 0.46
+        // 3. LOWER-RIGHT: Stacked Square Side Buttons (Light-gray top, Black w/ center dot bottom)
+        let skW = min(rightZoneW * 0.56, keyH * 0.94)
+        let skH = skW * 0.92
+        let skX = rcx - skW * 0.5
+        let sk1Y = knobCy + wellR + gap * 2.0
+        let sk2Y = sk1Y + skH + gap * 1.6
 
-        // Top side key
+        // Top side button (Light silver-gray cap)
         if topSideGlow > 0.05 {
-            drawGlowCircle(cx: sideKeyX + skW * 0.5, cyTop: sk1Y + skH * 0.5, radius: skW * 1.4, color: cCyan.withAlpha(0.55 * topSideGlow * alpha))
+            drawGlowCircle(cx: rcx, cyTop: sk1Y + skH * 0.5, radius: skW * 1.45, color: cCyan.withAlpha(0.55 * topSideGlow * alpha))
         }
         fillRoundedRect(
-            sideKeyX, sk1Y, skW, skH,
+            skX, sk1Y, skW, skH,
             radius: kbW * 0.005,
-            fill: RGBA.mix(RGBA(r: 0.15, g: 0.17, b: 0.22), cCyan, 0.45 * topSideGlow).withAlpha(alpha),
-            stroke: RGBA.mix(RGBA(r: 1, g: 1, b: 1, a: 0.15), cCyan, topSideGlow).withAlpha(alpha),
+            fill: RGBA.mix(RGBA(r: 0.72, g: 0.75, b: 0.80), cCyan, 0.35 * topSideGlow).withAlpha(alpha),
+            stroke: RGBA.mix(RGBA(r: 1, g: 1, b: 1, a: 0.45), cCyan, topSideGlow).withAlpha(alpha),
             lineWidth: topSideGlow > 0.2 ? 2.2 : 1.0
         )
+        // Center dimple on light-gray keycap
+        let dimR = skW * 0.18
+        ctx.saveGState()
+        ctx.setFillColor(RGBA(r: 0.55, g: 0.59, b: 0.65, a: 0.7 * alpha).cgColor)
+        ctx.fillEllipse(in: rectTop(rcx - dimR, sk1Y + skH * 0.5 - dimR, dimR * 2, dimR * 2))
+        ctx.restoreGState()
 
-        // Bottom side key
+        // Bottom side button (Dark charcoal cap + crisp center dot)
         if botSideGlow > 0.05 {
-            drawGlowCircle(cx: sideKeyX + skW * 0.5, cyTop: sk2Y + skH * 0.5, radius: skW * 1.4, color: cYellow.withAlpha(0.55 * botSideGlow * alpha))
+            drawGlowCircle(cx: rcx, cyTop: sk2Y + skH * 0.5, radius: skW * 1.45, color: cYellow.withAlpha(0.55 * botSideGlow * alpha))
         }
         fillRoundedRect(
-            sideKeyX, sk2Y, skW, skH,
+            skX, sk2Y, skW, skH,
             radius: kbW * 0.005,
-            fill: RGBA.mix(RGBA(r: 0.15, g: 0.17, b: 0.22), cYellow, 0.45 * botSideGlow).withAlpha(alpha),
-            stroke: RGBA.mix(RGBA(r: 1, g: 1, b: 1, a: 0.15), cYellow, botSideGlow).withAlpha(alpha),
+            fill: RGBA.mix(RGBA(r: 0.10, g: 0.11, b: 0.14), cYellow, 0.32 * botSideGlow).withAlpha(alpha),
+            stroke: RGBA.mix(RGBA(r: 0.45, g: 0.50, b: 0.60, a: 0.35), cYellow, botSideGlow).withAlpha(alpha),
             lineWidth: botSideGlow > 0.2 ? 2.2 : 1.0
         )
+        let dotR = max(1.8, skW * 0.085)
+        ctx.saveGState()
+        ctx.setFillColor(RGBA.mix(RGBA(r: 0.75, g: 0.80, b: 0.88), cYellow, botSideGlow).withAlpha(alpha).cgColor)
+        ctx.fillEllipse(in: rectTop(rcx - dotR, sk2Y + skH * 0.5 - dotR, dotR * 2, dotR * 2))
+        ctx.restoreGState()
 
-        // 3. Embedded 6x6 Dot-Matrix Display on bottom-right of keyboard
-        let dmSize = min(rightZoneW * 0.92, trayH * 0.34)
-        let dmCx = rcx + rightZoneW * 0.04
-        let dmCy = y0 + pad + trayH - dmSize * 0.54
-        drawDotMatrixEnclosure(cx: dmCx, cyTop: dmCy, size: dmSize, pixels: pixels, alpha: alpha, frameAccent: accent)
+        // 4. Subtle bottom-right "YOGO 75" micro-label
+        let labelY = min(y0 + kbH - pad * 0.45, sk2Y + skH + gap * 2.8)
+        drawText("YOGO 75", x: rcx, yTop: labelY, size: max(9, kbW * 0.0115), color: RGBA(r: 0.46, g: 0.52, b: 0.62), fontName: "Menlo-Bold", align: .center, alpha: 0.68 * alpha)
     }
 }
 
@@ -1240,7 +1318,9 @@ private func exportQAFrames(mp4Path: String, outDir: String) throws {
 // MARK: - Main
 
 let cwd = FileManager.default.currentDirectoryPath
-let repoRoot = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : cwd
+let positionalArgs = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("--") }
+let bannerOnly = CommandLine.arguments.contains("--banner-only")
+let repoRoot = positionalArgs.first ?? cwd
 let bannerOut = (repoRoot as NSString).appendingPathComponent("docs/hero-banner.png")
 let promoOut = (repoRoot as NSString).appendingPathComponent("promo/yogo75-ai-bridge-promo.mp4")
 let framesDir = (repoRoot as NSString).appendingPathComponent("promo/frames")
@@ -1248,8 +1328,10 @@ let framesDir = (repoRoot as NSString).appendingPathComponent("promo/frames")
 do {
     try writeHeroBanner(to: bannerOut)
     print("Wrote hero banner: \(bannerOut)")
-    try writePromoMP4(to: promoOut)
-    try exportQAFrames(mp4Path: promoOut, outDir: framesDir)
+    if !bannerOnly {
+        try writePromoMP4(to: promoOut)
+        try exportQAFrames(mp4Path: promoOut, outDir: framesDir)
+    }
 } catch {
     fputs("ERR: \(error)\n", stderr)
     exit(1)
