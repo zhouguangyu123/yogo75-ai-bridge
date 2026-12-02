@@ -136,8 +136,18 @@ yogo75-ai-bridge/
 │   └── hero-banner.png           # 项目宣传横幅
 ├── promo/
 │   └── render_promo.swift        # 原生 Swift 1080p60 宣传视频与配乐生成器
+├── CHANGELOG.md                  # 版本更新日志
 └── LICENSE                       # MIT License
 ```
+
+## 更新日志
+
+- **v1.2.1 (2026-12-02)**：修复旋钮单格双跳（幂等 `AXValue` 优先 + `10ms` 轮询，禁止与 `ArrowKey` 叠加）；放开 `findReasoningSliderFast` 多窗口扫描消除首次 `~1.2s` 回退；`rotaryDebounceMs` 设为 `95ms`。
+- **v1.2.0 (2026-12-02)**：缓存活动 `AXSlider` + 轻量反序 DFS，连续拧旋钮 0 次整树扫描（降至 `~20–45ms`）。
+- **v1.1.0 (2026-12-02)**：新增 2.4G 无线接收器支持（`PID=0x11FF`, 32B 拆包 + `--self-test`）、修复纯文本确认黄色 `?` Hook 识别，补充蓝牙 BLE 限制说明。
+- **v1.0.0 (2026-12-02)**：首个开源版本发布（菜单栏旋钮/侧键桥接、`0xFF60` 零 Flash 损耗点阵直驱、协议文档与一键安装脚本）。
+
+👉 查看详细改动与技术说明：[完整更新日志 CHANGELOG.md](CHANGELOG.md)
 
 ## 深入阅读与卸载
 - 协议细节与字节结构：[docs/HID-PROTOCOL.md](docs/HID-PROTOCOL.md)
