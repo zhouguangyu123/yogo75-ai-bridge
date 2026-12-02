@@ -1,0 +1,9 @@
+.DS_Store
+build/
+*.app/
+yogo-led
+promo/*.mp4
+promo/frames/
+promo/render_promo
+*.log
+cmd.json
