@@ -35,11 +35,7 @@ CONFIRM_PHRASES = (
     "确认一下",
     "确认是否",
     "确认下面",
-    "需要你",
-    "请先",
-    "告诉我",
     "回我",
-    "回复",
     "是否同意",
     "是否需要",
     "要不要",
@@ -48,7 +44,6 @@ CONFIRM_PHRASES = (
     "合适吗",
     "对上了吗",
     "请选择",
-    "等你",
     "权限弹窗",
     "创建频道",
     "please confirm",
@@ -56,7 +51,6 @@ CONFIRM_PHRASES = (
     "would you like",
     "do you want",
     "should i",
-    "let me know",
     "awaiting your",
 )
 
@@ -120,13 +114,17 @@ def detect_waiting_confirmation(transcript_path: str) -> bool:
     if not latest_model_text:
         return False
 
-    tail = latest_model_text[-450:]
-    tail_lower = tail.lower()
-    if any(p in tail_lower for p in CONFIRM_PHRASES):
-        return True
-
+    tail = latest_model_text[-280:]
     non_empty_lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
     if non_empty_lines and non_empty_lines[-1].endswith(("？", "?")):
+        return True
+
+    prose_lines = [
+        ln for ln in non_empty_lines
+        if not ln.startswith(("|", "- ", "* "))
+    ]
+    prose_tail = "\n".join(prose_lines[-2:]).lower()
+    if any(p in prose_tail for p in CONFIRM_PHRASES):
         return True
     return False
 
