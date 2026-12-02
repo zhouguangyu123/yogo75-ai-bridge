@@ -1,0 +1,6 @@
+{
+  "successIdleSec": 180,
+  "alertIdleSec": 600,
+  "runningMaxSec": 1800,
+  "fps": 8
+}

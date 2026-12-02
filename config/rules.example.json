@@ -1,0 +1,120 @@
+{
+  "antigravityBundleIDs": [
+    "com.google.antigravity",
+    "com.electron.antigravity-manager"
+  ],
+  "codexBundleIDs": [
+    "com.openai.codex"
+  ],
+  "topKeyCode": 103,
+  "bottomKeyCode": 105,
+  "topAction": "voice",
+  "bottomAction": "smart_send_or_stop",
+  "nonTargetSideKeyRestore": true,
+  "rotaryDebounceMs": 220,
+  "menuOpenDelayMs": 420,
+  "menuOpenGuardMs": 550,
+  "autoClosePopoverMs": 1500,
+  "maxDepth": 65,
+  "maxNodes": 12000,
+  "approveExact": [
+    "批准",
+    "允许",
+    "允许一次",
+    "继续",
+    "同意",
+    "运行",
+    "执行",
+    "确定",
+    "确认",
+    "proceed",
+    "allow",
+    "allow once",
+    "approve",
+    "accept",
+    "accept all",
+    "run",
+    "confirm",
+    "yes"
+  ],
+  "approveContains": [
+    "allow",
+    "approve",
+    "proceed",
+    "accept",
+    "允许",
+    "批准",
+    "继续"
+  ],
+  "approveExclude": [
+    "始终允许",
+    "总是允许",
+    "always allow",
+    "always approve",
+    "拒绝",
+    "不允许",
+    "取消",
+    "停止",
+    "reject",
+    "reject all",
+    "deny",
+    "decline",
+    "cancel",
+    "stop",
+    "dismiss",
+    "continue as a new conversation",
+    "show in main conversation",
+    "undo",
+    "copy",
+    "review",
+    "running"
+  ],
+  "rejectExact": [
+    "拒绝",
+    "不允许",
+    "取消",
+    "停止",
+    "reject",
+    "reject all",
+    "deny",
+    "decline",
+    "cancel",
+    "stop",
+    "dismiss"
+  ],
+  "rejectContains": [
+    "reject",
+    "deny",
+    "decline",
+    "拒绝",
+    "不允许"
+  ],
+  "tierPatterns": [
+    {
+      "tier": 0,
+      "tokens": ["low"],
+      "substrings": []
+    },
+    {
+      "tier": 1,
+      "tokens": ["medium", "med"],
+      "substrings": []
+    },
+    {
+      "tier": 2,
+      "tokens": ["high"],
+      "substrings": []
+    },
+    {
+      "tier": 3,
+      "tokens": ["extra", "xhigh"],
+      "substrings": ["extra high", "xhigh", "超高", "极高"]
+    }
+  ],
+  "allowModelPrefixInTierItems": false,
+  "useMouseClickFallback": false,
+  "closeMenuAfterSelect": {
+    "antigravity": false,
+    "codex": false
+  }
+}
