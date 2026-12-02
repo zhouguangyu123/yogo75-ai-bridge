@@ -3,10 +3,11 @@ import IOKit
 import IOKit.hid
 import Darwin
 
-private let targetVID = 0x373B // 14139
-private let targetPID = 0x119B // 4507
-private let targetUsagePage = 0xFF60 // 65376
-private let targetUsage = 0x0061 // 97
+private let targetVID = 0x373B        // 14139
+private let wiredPID = 0x119B         // 4507 (USB wired, 64-byte HID)
+private let wireless24gPID = 0x11FF   // 4607 (2.4G dongle, 32-byte HID)
+private let targetUsagePage = 0xFF60  // 65376
+private let targetUsage = 0x0061      // 97
 
 private let configPath: String = {
     if let env = ProcessInfo.processInfo.environment["YOGO_BRIDGE_HOME"], !env.isEmpty {
@@ -39,15 +40,17 @@ private func loadConfig() -> LedConfig {
     return cfg
 }
 
-// Captured fallback 54 bytes (payload[10..<64]) if live aa 14 read fails
-private let defaultConfigTail54: [UInt8] = [
-    // [10..37] backlight & sidelight config (28 bytes)
+// Captured fallback 56-byte lighting block (indexes 8..63 of wired write packet, where dot-matrix lives at [30..37])
+private let defaultConfig56: [UInt8] = [
+    // [0..1] reserved
+    0x00, 0x00,
+    // [2..29] backlight & sidelight config (28 bytes -> wired [10..37])
     0x03, 0x5A, 0x03, 0x00, 0x00, 0x2F, 0x54, 0xEB, 0x00, 0x00,
     0x01, 0x22, 0x01, 0x01, 0x00, 0xFF, 0x00, 0x00, 0x00,
     0x01, 0x5A, 0x03, 0x01, 0x00, 0xFF, 0x00, 0x00, 0x00,
-    // [38..45] dot-matrix section placeholder (8 bytes)
+    // [30..37] dot-matrix section placeholder (8 bytes -> wired [38..45])
     0x06, 0x5A, 0x02, 0x00, 0x01, 0x00, 0x78, 0xFF,
-    // [46..63] tail (18 bytes)
+    // [38..55] tail (18 bytes -> wired [46..63])
     0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xFF, 0xFF, 0x00, 0x08, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00,
 ]
@@ -65,38 +68,181 @@ private final class ReportCollector {
 private let inputReportCallback: IOHIDReportCallback = { context, _, _, _, _, report, len in
     guard let context = context else { return }
     let collector = Unmanaged<ReportCollector>.fromOpaque(context).takeUnretainedValue()
-    let bytes = Array(UnsafeBufferPointer(start: report, count: len))
+    var bytes = Array(UnsafeBufferPointer(start: report, count: len))
+    // Normalize optional report-ID prefix on 2.4G / macOS HID reports
+    if bytes.count >= 9 && bytes[0] != 0xAA && bytes[1] == 0xAA {
+        bytes = Array(bytes.dropFirst())
+    }
     if bytes.count >= 8 && bytes[0] == 0xAA && bytes[1] == collector.expectedCmd && bytes[5] == collector.expectedSeq {
         collector.matchedReport = bytes
     }
 }
 
-private func findYogoHIDDevice(manager: IOHIDManager) -> IOHIDDevice? {
+private struct DetectedDevice {
+    let device: IOHIDDevice
+    let pid: Int
+    let isWireless: Bool
+    let reportSize: Int
+    let maxDataLen: Int
+    let outputReportId: CFIndex
+    var transportName: String { isWireless ? "2.4g" : "wired" }
+}
+
+private func resolveOutputReportId(device: IOHIDDevice) -> CFIndex {
+    let match = [kIOHIDElementTypeKey as String: kIOHIDElementTypeOutput] as CFDictionary
+    guard let elements = IOHIDDeviceCopyMatchingElements(device, match, 0) as? [IOHIDElement] else {
+        return 0
+    }
+    for el in elements {
+        let rid = IOHIDElementGetReportID(el)
+        if rid != 0 {
+            return CFIndex(rid)
+        }
+    }
+    return 0
+}
+
+private func findYogoHIDDevice(manager: IOHIDManager) -> DetectedDevice? {
     guard let devSet = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return nil }
+    var wiredMatch: DetectedDevice?
+    var wirelessMatch: DetectedDevice?
+
     for dev in devSet {
         let vid = (IOHIDDeviceGetProperty(dev, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue ?? 0
         let pid = (IOHIDDeviceGetProperty(dev, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue ?? 0
         let up = (IOHIDDeviceGetProperty(dev, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber)?.intValue ?? 0
         let u = (IOHIDDeviceGetProperty(dev, kIOHIDPrimaryUsageKey as CFString) as? NSNumber)?.intValue ?? 0
-        if vid == targetVID && pid == targetPID && up == targetUsagePage && u == targetUsage {
-            return dev
+        guard vid == targetVID, up == targetUsagePage, u == targetUsage,
+              (pid == wiredPID || pid == wireless24gPID) else {
+            continue
+        }
+        let isWireless = (pid == wireless24gPID)
+        let devMaxOut = (IOHIDDeviceGetProperty(dev, kIOHIDMaxOutputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 0
+        let reportSize = (devMaxOut == 32 || devMaxOut == 64) ? devMaxOut : (isWireless ? 32 : 64)
+        let maxDataLen = reportSize - 8
+        let rid = resolveOutputReportId(device: dev)
+        let cand = DetectedDevice(
+            device: dev,
+            pid: pid,
+            isWireless: isWireless,
+            reportSize: reportSize,
+            maxDataLen: maxDataLen,
+            outputReportId: rid
+        )
+        if isWireless {
+            wirelessMatch = cand
+        } else {
+            wiredMatch = cand
         }
     }
-    return nil
+    // Prefer wired USB if both wired & 2.4G dongle are connected simultaneously
+    return wiredMatch ?? wirelessMatch
+}
+
+// MARK: - Protocol Packet Builders (Shared Between Live HID & --self-test)
+
+private func makeWriteConfigPackets(
+    buf64: [UInt8],
+    maxDataLen: Int,
+    reportSize: Int,
+    nextSeq: () -> UInt8
+) -> [[UInt8]] {
+    let total = 64
+    let step = max(8, maxDataLen)
+    var out: [[UInt8]] = []
+    var offset = 0
+    while offset < total {
+        let chunkLen = min(step, total - offset)
+        var pkt = [UInt8](repeating: 0, count: reportSize)
+        pkt[0] = 0xAA
+        pkt[1] = 0x15
+        pkt[2] = UInt8(offset & 0xFF)
+        pkt[3] = UInt8((offset >> 8) & 0xFF)
+        pkt[4] = UInt8(chunkLen & 0xFF)
+        pkt[5] = nextSeq()
+        pkt[6] = 0x00
+        pkt[7] = 0x00
+        for i in 0..<chunkLen {
+            pkt[8 + i] = buf64[offset + i]
+        }
+        out.append(pkt)
+        offset += chunkLen
+    }
+    return out
+}
+
+private func makeReadConfigPackets(
+    maxDataLen: Int,
+    reportSize: Int,
+    nextSeq: () -> UInt8
+) -> [(offset: Int, len: Int, packet: [UInt8])] {
+    let specs: [(Int, Int)] = (maxDataLen <= 24)
+        ? [(0, 24), (24, 24), (48, 16)]
+        : [(0, 56)]
+    return specs.map { (offset, len) in
+        var pkt = [UInt8](repeating: 0, count: reportSize)
+        pkt[0] = 0xAA
+        pkt[1] = 0x14
+        pkt[2] = UInt8(offset & 0xFF)
+        pkt[3] = UInt8((offset >> 8) & 0xFF)
+        pkt[4] = UInt8(len & 0xFF)
+        pkt[5] = nextSeq()
+        return (offset, len, pkt)
+    }
+}
+
+private func makeLiveFramePackets(
+    pixels: [(UInt8, UInt8, UInt8)],
+    maxDataLen: Int,
+    reportSize: Int,
+    nextSeq: () -> UInt8
+) -> [[UInt8]] {
+    var payload = [UInt8]()
+    payload.reserveCapacity(72)
+    for i in 0..<36 {
+        let (r, g, b) = i < pixels.count ? pixels[i] : (0, 0, 0)
+        let v = (UInt16(r >> 3) << 11) | (UInt16(g >> 2) << 5) | UInt16(b >> 3)
+        payload.append(UInt8(v & 0xFF))
+        payload.append(UInt8((v >> 8) & 0xFF))
+    }
+
+    let step = max(8, maxDataLen)
+    var packets: [[UInt8]] = []
+    var offset = 0
+    while offset < 72 {
+        let chunkLen = min(step, 72 - offset)
+        var pkt = [UInt8](repeating: 0, count: reportSize)
+        pkt[0] = 0xAA
+        pkt[1] = 0x3C
+        pkt[2] = UInt8(offset & 0xFF)
+        pkt[3] = UInt8((offset >> 8) & 0xFF)
+        pkt[4] = UInt8(chunkLen & 0xFF)
+        pkt[5] = nextSeq()
+        pkt[6] = 0x00
+        pkt[7] = 0x00
+        for i in 0..<chunkLen {
+            pkt[8 + i] = payload[offset + i]
+        }
+        packets.append(pkt)
+        offset += chunkLen
+    }
+    return packets
 }
 
 private final class YogoHIDConnection {
     private var manager: IOHIDManager?
-    private var device: IOHIDDevice?
+    private var detected: DetectedDevice?
     private let collector = ReportCollector()
     private var inBuf = [UInt8](repeating: 0, count: 64)
     private var seq: UInt8 = UInt8(truncatingIfNeeded: Int(Date().timeIntervalSince1970 * 100) & 0xFF)
+
+    var isWireless: Bool { detected?.isWireless ?? false }
+    var transportName: String { detected?.transportName ?? "unknown" }
 
     func open() -> Result<Void, HIDError> {
         let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         let matchDict: [String: Any] = [
             kIOHIDVendorIDKey as String: targetVID,
-            kIOHIDProductIDKey as String: targetPID,
             kIOHIDPrimaryUsagePageKey as String: targetUsagePage,
             kIOHIDPrimaryUsageKey as String: targetUsage,
         ]
@@ -105,30 +251,30 @@ private final class YogoHIDConnection {
         if mgrOpen != kIOReturnSuccess {
             return .failure(HIDError(message: "IOHIDManagerOpen returned 0x\(String(mgrOpen, radix: 16))"))
         }
-        guard let dev = findYogoHIDDevice(manager: mgr) else {
+        guard let found = findYogoHIDDevice(manager: mgr) else {
             IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
-            return .failure(HIDError(message: "ATK Yogo75 PRO raw HID interface (0xFF60/0x0061) not found"))
+            return .failure(HIDError(message: "ATK Yogo75 PRO raw HID interface (0xFF60/0x0061, wired 0x119B or 2.4G 0x11FF) not found"))
         }
-        let openRes = IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone))
+        let openRes = IOHIDDeviceOpen(found.device, IOOptionBits(kIOHIDOptionsTypeNone))
         if openRes != kIOReturnSuccess {
             IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
             return .failure(HIDError(message: "IOHIDDeviceOpen returned 0x\(String(openRes, radix: 16))"))
         }
 
         let ctx = Unmanaged.passUnretained(collector).toOpaque()
-        IOHIDDeviceRegisterInputReportCallback(dev, &inBuf, inBuf.count, inputReportCallback, ctx)
-        IOHIDDeviceScheduleWithRunLoop(dev, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
+        IOHIDDeviceRegisterInputReportCallback(found.device, &inBuf, inBuf.count, inputReportCallback, ctx)
+        IOHIDDeviceScheduleWithRunLoop(found.device, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
 
         self.manager = mgr
-        self.device = dev
+        self.detected = found
         return .success(())
     }
 
     func close() {
-        if let dev = device {
-            IOHIDDeviceUnscheduleFromRunLoop(dev, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
-            IOHIDDeviceClose(dev, IOOptionBits(kIOHIDOptionsTypeNone))
-            device = nil
+        if let det = detected {
+            IOHIDDeviceUnscheduleFromRunLoop(det.device, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
+            IOHIDDeviceClose(det.device, IOOptionBits(kIOHIDOptionsTypeNone))
+            detected = nil
         }
         if let mgr = manager {
             IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -142,54 +288,82 @@ private final class YogoHIDConnection {
         return s
     }
 
-    func sendAndWaitAck(packet: [UInt8], timeoutSec: TimeInterval = 0.20) -> Result<[UInt8], HIDError> {
-        guard let dev = device else {
+    func sendAndWaitAck(packet: [UInt8], timeoutSec: TimeInterval? = nil) -> Result<[UInt8], HIDError> {
+        guard let det = detected else {
             return .failure(HIDError(message: "HID device not opened"))
         }
+        let waitSec = timeoutSec ?? (det.isWireless ? 0.60 : 0.20)
+        let maxAttempts = det.isWireless ? 2 : 1
+
         var pkt = packet
-        if pkt.count < 64 {
-            pkt.append(contentsOf: repeatElement(0, count: 64 - pkt.count))
-        }
-        collector.expectedCmd = pkt[1]
-        collector.expectedSeq = pkt[5]
-        collector.matchedReport = nil
-
-        let res = pkt.withUnsafeMutableBytes { raw -> IOReturn in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return kIOReturnError }
-            return IOHIDDeviceSetReport(dev, kIOHIDReportTypeOutput, 0, ptr, 64)
-        }
-        if res != kIOReturnSuccess {
-            return .failure(HIDError(message: "IOHIDDeviceSetReport cmd=0x\(String(pkt[1], radix: 16)) returned 0x\(String(res, radix: 16))"))
+        if pkt.count < det.reportSize {
+            pkt.append(contentsOf: repeatElement(0, count: det.reportSize - pkt.count))
+        } else if pkt.count > det.reportSize {
+            pkt = Array(pkt.prefix(det.reportSize))
         }
 
-        let deadline = Date().addingTimeInterval(timeoutSec)
-        while collector.matchedReport == nil && Date() < deadline {
-            CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.01, true)
-        }
+        for attempt in 0..<maxAttempts {
+            collector.expectedCmd = pkt[1]
+            collector.expectedSeq = pkt[5]
+            collector.matchedReport = nil
 
-        guard let reply = collector.matchedReport else {
-            return .failure(HIDError(message: "Timeout waiting ACK for cmd=0x\(String(pkt[1], radix: 16)) seq=0x\(String(pkt[5], radix: 16))"))
+            let res = pkt.withUnsafeMutableBytes { raw -> IOReturn in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return kIOReturnError }
+                return IOHIDDeviceSetReport(det.device, kIOHIDReportTypeOutput, det.outputReportId, ptr, det.reportSize)
+            }
+            if res != kIOReturnSuccess {
+                if attempt + 1 < maxAttempts {
+                    usleep(15_000)
+                    continue
+                }
+                return .failure(HIDError(message: "IOHIDDeviceSetReport(\(det.transportName)) cmd=0x\(String(pkt[1], radix: 16)) returned 0x\(String(res, radix: 16))"))
+            }
+
+            let deadline = Date().addingTimeInterval(waitSec)
+            while collector.matchedReport == nil && Date() < deadline {
+                CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.01, true)
+            }
+
+            guard let reply = collector.matchedReport else {
+                if attempt + 1 < maxAttempts {
+                    pkt[5] = nextSeq()
+                    continue
+                }
+                return .failure(HIDError(message: "Timeout(\(det.transportName)) waiting ACK for cmd=0x\(String(pkt[1], radix: 16)) seq=0x\(String(pkt[5], radix: 16))"))
+            }
+            if reply.count < 8 || reply[7] != 0x55 {
+                let statusByte = reply.count >= 8 ? String(format: "0x%02x", reply[7]) : "short(\(reply.count))"
+                return .failure(HIDError(message: "HID NAK(\(det.transportName)) for cmd=0x\(String(pkt[1], radix: 16)) seq=0x\(String(pkt[5], radix: 16)) status=\(statusByte)"))
+            }
+            return .success(reply)
         }
-        if reply.count < 8 || reply[7] != 0x55 {
-            let statusByte = reply.count >= 8 ? String(format: "0x%02x", reply[7]) : "short(\(reply.count))"
-            return .failure(HIDError(message: "HID NAK for cmd=0x\(String(pkt[1], radix: 16)) seq=0x\(String(pkt[5], radix: 16)) status=\(statusByte)"))
-        }
-        return .success(reply)
+        return .failure(HIDError(message: "Unexpected retry fallthrough"))
     }
 
     func unlockSession() -> Result<Void, HIDError> {
-        var pkt = [UInt8](repeating: 0, count: 64)
+        guard let det = detected else {
+            return .failure(HIDError(message: "HID device not opened"))
+        }
+        var pkt = [UInt8](repeating: 0, count: det.reportSize)
         pkt[0] = 0xAA; pkt[1] = 0x10; pkt[5] = nextSeq()
         return sendAndWaitAck(packet: pkt).map { _ in () }
     }
 
-    func readLiveConfig54() -> [UInt8] {
-        var pkt = [UInt8](repeating: 0, count: 64)
-        pkt[0] = 0xAA; pkt[1] = 0x14; pkt[4] = 0x38; pkt[5] = nextSeq()
-        if case .success(let reply) = sendAndWaitAck(packet: pkt), reply.count >= 64 {
-            return Array(reply[10..<64])
+    func readLiveConfig64() -> [UInt8] {
+        var buf64 = defaultConfig56 + [UInt8](repeating: 0, count: 8)
+        guard let det = detected else { return buf64 }
+
+        let reqs = makeReadConfigPackets(maxDataLen: det.maxDataLen, reportSize: det.reportSize, nextSeq: nextSeq)
+        for req in reqs {
+            guard case .success(let reply) = sendAndWaitAck(packet: req.packet),
+                  reply.count >= 8 + req.len else {
+                return defaultConfig56 + [UInt8](repeating: 0, count: 8)
+            }
+            for i in 0..<req.len where (req.offset + i) < 64 {
+                buf64[req.offset + i] = reply[8 + i]
+            }
         }
-        return defaultConfigTail54
+        return buf64
     }
 
     func setPresetMode(
@@ -201,58 +375,46 @@ private final class YogoHIDConnection {
         b: UInt8,
         preserveModeColors: Bool = false
     ) -> Result<Void, HIDError> {
+        guard let det = detected else {
+            return .failure(HIDError(message: "HID device not opened"))
+        }
         if case .failure(let err) = unlockSession() { return .failure(err) }
-        let tail54 = readLiveConfig54()
+        var buf64 = readLiveConfig64()
 
         // end_sync_dot / prepare (0x3D)
-        var pPrep = [UInt8](repeating: 0, count: 64)
+        var pPrep = [UInt8](repeating: 0, count: det.reportSize)
         pPrep[0] = 0xAA; pPrep[1] = 0x3D; pPrep[5] = nextSeq()
         if case .failure(let err) = sendAndWaitAck(packet: pPrep) { return .failure(err) }
 
-        var pWrite = [UInt8](repeating: 0, count: 64)
-        let writeHeader: [UInt8] = [0xAA, 0x15, 0x00, 0x00, 0x38, nextSeq(), 0x00, 0x00, 0x00, 0x00]
-        for (i, v) in writeHeader.enumerated() { pWrite[i] = v }
-        for (i, v) in tail54.enumerated() where i < 54 { pWrite[10 + i] = v }
-
         if preserveModeColors {
-            pWrite[38] = mode
-            pWrite[39] = max(tail54.count > 29 ? tail54[29] : 0x5A, 0x5A)
+            buf64[30] = mode
+            buf64[31] = max(buf64[31], 0x5A)
         } else {
-            pWrite[38] = mode
-            pWrite[39] = brightness
-            pWrite[40] = speed
-            pWrite[41] = 0x00
-            pWrite[42] = 0x01 // custom RGB enabled
-            pWrite[43] = r
-            pWrite[44] = g
-            pWrite[45] = b
+            buf64[30] = mode
+            buf64[31] = brightness
+            buf64[32] = speed
+            buf64[33] = 0x00
+            buf64[34] = 0x01 // custom RGB enabled
+            buf64[35] = r
+            buf64[36] = g
+            buf64[37] = b
         }
 
-        if case .failure(let err) = sendAndWaitAck(packet: pWrite) { return .failure(err) }
-
-        var pCommit = [UInt8](repeating: 0, count: 64)
-        pCommit[0] = 0xAA; pCommit[1] = 0x15; pCommit[2] = 0x38; pCommit[4] = 0x08; pCommit[5] = nextSeq()
-        if case .failure(let err) = sendAndWaitAck(packet: pCommit) { return .failure(err) }
+        let writePkts = makeWriteConfigPackets(buf64: buf64, maxDataLen: det.maxDataLen, reportSize: det.reportSize, nextSeq: nextSeq)
+        for pkt in writePkts {
+            if case .failure(let err) = sendAndWaitAck(packet: pkt) { return .failure(err) }
+        }
         return .success(())
     }
 
     func sendLiveFrame(_ pixels: [(UInt8, UInt8, UInt8)]) -> Result<Void, HIDError> {
-        var payload = [UInt8]()
-        payload.reserveCapacity(72)
-        for i in 0..<36 {
-            let (r, g, b) = i < pixels.count ? pixels[i] : (0, 0, 0)
-            let v = (UInt16(r >> 3) << 11) | (UInt16(g >> 2) << 5) | UInt16(b >> 3)
-            payload.append(UInt8(v & 0xFF))
-            payload.append(UInt8((v >> 8) & 0xFF))
+        guard let det = detected else {
+            return .failure(HIDError(message: "HID device not opened"))
         }
-
-        var p1: [UInt8] = [0xAA, 0x3C, 0x00, 0x00, 56, nextSeq(), 0x00, 0x00]
-        p1.append(contentsOf: payload[0..<56])
-        if case .failure(let err) = sendAndWaitAck(packet: p1) { return .failure(err) }
-
-        var p2: [UInt8] = [0xAA, 0x3C, 56, 0x00, 16, nextSeq(), 0x00, 0x00]
-        p2.append(contentsOf: payload[56..<72])
-        if case .failure(let err) = sendAndWaitAck(packet: p2) { return .failure(err) }
+        let packets = makeLiveFramePackets(pixels: pixels, maxDataLen: det.maxDataLen, reportSize: det.reportSize, nextSeq: nextSeq)
+        for pkt in packets {
+            if case .failure(let err) = sendAndWaitAck(packet: pkt) { return .failure(err) }
+        }
         return .success(())
     }
 }
@@ -434,7 +596,8 @@ private func runDaemon(state: String) -> Int32 {
     var lastUnlock = Date()
     let startTime = Date()
     let period = animationPeriodSec(for: state)
-    let frameInterval = 1.0 / Double(cfg.fps)
+    let effectiveFps = conn.isWireless ? min(cfg.fps, 6) : cfg.fps
+    let frameInterval = 1.0 / Double(max(1, effectiveFps))
     let maxSec = maxTimeoutSec(for: state, cfg: cfg)
 
     var timedOut = false
@@ -491,8 +654,51 @@ private func runWaitIdle(seconds: Int) -> Int32 {
     return 0
 }
 
+private func runSelfTest() -> Int32 {
+    var s: UInt8 = 0x10
+    let next: () -> UInt8 = { let v = s; s &+= 1; return v }
+
+    var buf64 = defaultConfig56 + [UInt8](repeating: 0, count: 8)
+    buf64[30] = 0x0A; buf64[31] = 0x5A; buf64[32] = 0x02; buf64[33] = 0x00
+    buf64[34] = 0x01; buf64[35] = 0x00; buf64[36] = 0xE6; buf64[37] = 0x5A
+
+    let wiredWrite = makeWriteConfigPackets(buf64: buf64, maxDataLen: 56, reportSize: 64, nextSeq: next)
+    assert(wiredWrite.count == 2 && wiredWrite[0].count == 64 && wiredWrite[1].count == 64)
+    assert(wiredWrite[0][1] == 0x15 && wiredWrite[0][2] == 0 && wiredWrite[0][4] == 56)
+    assert(wiredWrite[0][38] == 0x0A && wiredWrite[0][39] == 0x5A && wiredWrite[0][43] == 0x00 && wiredWrite[0][44] == 0xE6 && wiredWrite[0][45] == 0x5A)
+    assert(wiredWrite[1][1] == 0x15 && wiredWrite[1][2] == 0x38 && wiredWrite[1][4] == 8)
+
+    let wifiWrite = makeWriteConfigPackets(buf64: buf64, maxDataLen: 24, reportSize: 32, nextSeq: next)
+    assert(wifiWrite.count == 3 && wifiWrite.allSatisfy { $0.count == 32 })
+    assert(wifiWrite[0][2] == 0 && wifiWrite[0][4] == 24)
+    assert(wifiWrite[1][2] == 24 && wifiWrite[1][4] == 24)
+    assert(wifiWrite[1][8 + 6] == 0x0A && wifiWrite[1][8 + 7] == 0x5A && wifiWrite[1][8 + 13] == 0x5A)
+    assert(wifiWrite[2][2] == 48 && wifiWrite[2][4] == 16)
+
+    let frame = renderFrame(state: "running", phase: .pi)
+    let wiredLive = makeLiveFramePackets(pixels: frame, maxDataLen: 56, reportSize: 64, nextSeq: next)
+    assert(wiredLive.count == 2 && wiredLive[0][4] == 56 && wiredLive[1][2] == 56 && wiredLive[1][4] == 16)
+
+    let wifiLive = makeLiveFramePackets(pixels: frame, maxDataLen: 24, reportSize: 32, nextSeq: next)
+    assert(wifiLive.count == 3 && wifiLive.allSatisfy { $0.count == 32 })
+    assert(wifiLive[0][2] == 0 && wifiLive[0][4] == 24)
+    assert(wifiLive[1][2] == 24 && wifiLive[1][4] == 24)
+    assert(wifiLive[2][2] == 48 && wifiLive[2][4] == 24)
+
+    let wiredRead = makeReadConfigPackets(maxDataLen: 56, reportSize: 64, nextSeq: next)
+    let wifiRead = makeReadConfigPackets(maxDataLen: 24, reportSize: 32, nextSeq: next)
+    assert(wiredRead.count == 1 && wiredRead[0].len == 56)
+    assert(wifiRead.count == 3 && wifiRead.map(\.len) == [24, 24, 16])
+
+    print("SELF_TEST_OK wired=(64B,2pkts) wireless24g=(32B,3pkts)")
+    return 0
+}
+
 // Entry point
 let args = CommandLine.arguments
+if args.contains("--self-test") {
+    exit(runSelfTest())
+}
 if args.count >= 3 && args[1] == "--daemon" {
     let st = args[2].lowercased()
     guard st == "running" || st == "confirm" || st == "error" else { exit(2) }
@@ -506,7 +712,7 @@ if args.count >= 3 && args[1] == "--wait-idle" {
 let stateName = (args.count > 1 ? args[1] : "running").lowercased()
 let validStates = Set(["running", "confirm", "success", "error", "idle", "off"])
 guard validStates.contains(stateName) else {
-    fputs("Usage: yogo-led <running|confirm|success|error|idle|off>\n", stderr)
+    fputs("Usage: yogo-led <running|confirm|success|error|idle|off|--self-test>\n", stderr)
     exit(2)
 }
 
@@ -518,6 +724,7 @@ if case .failure(let err) = conn.open() {
     fputs("ERR: \(err.message)\n", stderr)
     exit(1)
 }
+private let tr = conn.transportName
 
 switch stateName {
 case "running", "confirm", "error":
@@ -533,7 +740,7 @@ case "running", "confirm", "error":
     }
     conn.close()
     spawnDetached(args: ["--daemon", stateName])
-    print("OK ack=0x55 state=\(stateName) live=6x6 daemon=spawned")
+    print("OK ack=0x55 transport=\(tr) state=\(stateName) live=6x6 daemon=spawned")
 
 case "success":
     let res = conn.setPresetMode(mode: 0x0A, brightness: 0x5A, speed: 0x02, r: 0x00, g: 0xE6, b: 0x5A)
@@ -543,7 +750,7 @@ case "success":
         exit(1)
     }
     spawnDetached(args: ["--wait-idle", "\(cfg.successIdleSec)"])
-    print("OK ack=0x55 state=success mode=0xa bright=90 rgb=(0,230,90) idleIn=\(cfg.successIdleSec)s")
+    print("OK ack=0x55 transport=\(tr) state=success mode=0xa bright=90 rgb=(0,230,90) idleIn=\(cfg.successIdleSec)s")
 
 case "idle":
     let res = conn.setPresetMode(mode: 0x06, brightness: 0x5A, speed: 0x02, r: 0, g: 0, b: 0, preserveModeColors: true)
@@ -552,7 +759,7 @@ case "idle":
         fputs("ERR: \(err.message)\n", stderr)
         exit(1)
     }
-    print("OK ack=0x55 state=idle mode=0x6 restored=custom")
+    print("OK ack=0x55 transport=\(tr) state=idle mode=0x6 restored=custom")
 
 case "off":
     let res = conn.setPresetMode(mode: 0x00, brightness: 0x00, speed: 0x02, r: 0, g: 0, b: 0)
@@ -561,7 +768,7 @@ case "off":
         fputs("ERR: \(err.message)\n", stderr)
         exit(1)
     }
-    print("OK ack=0x55 state=off mode=0x0 bright=0")
+    print("OK ack=0x55 transport=\(tr) state=off mode=0x0 bright=0")
 
 default:
     conn.close()
