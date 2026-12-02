@@ -11,7 +11,7 @@
   "topAction": "voice",
   "bottomAction": "smart_send_or_stop",
   "nonTargetSideKeyRestore": true,
-  "rotaryDebounceMs": 60,
+  "rotaryDebounceMs": 95,
   "menuOpenDelayMs": 130,
   "menuOpenGuardMs": 280,
   "autoClosePopoverMs": 1500,
