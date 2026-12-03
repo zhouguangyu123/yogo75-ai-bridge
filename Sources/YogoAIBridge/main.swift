@@ -96,6 +96,19 @@ private struct BridgeRules: Codable {
     var allowModelPrefixInTierItems: Bool
     var useMouseClickFallback: Bool
     var closeMenuAfterSelect: CloseMenuConfig
+    var webBrowserBundleIDs: [String]?
+    var webHubURL: String?
+    var webFocusFile: String?
+
+    var effectiveWebBrowserBundleIDs: [String] {
+        webBrowserBundleIDs ?? ["com.google.Chrome", "com.citrolabs.ego.lite"]
+    }
+    var effectiveWebHubURL: String {
+        webHubURL ?? "http://127.0.0.1:17575"
+    }
+    var effectiveWebFocusFile: String {
+        webFocusFile ?? "/tmp/yogo-web-active.json"
+    }
 
     static let `default` = BridgeRules(
         antigravityBundleIDs: ["com.google.antigravity", "com.electron.antigravity-manager"],
@@ -131,7 +144,10 @@ private struct BridgeRules: Codable {
         ],
         allowModelPrefixInTierItems: true,
         useMouseClickFallback: true,
-        closeMenuAfterSelect: CloseMenuConfig(antigravity: false, codex: false)
+        closeMenuAfterSelect: CloseMenuConfig(antigravity: false, codex: false),
+        webBrowserBundleIDs: ["com.google.Chrome", "com.citrolabs.ego.lite"],
+        webHubURL: "http://127.0.0.1:17575",
+        webFocusFile: "/tmp/yogo-web-active.json"
     )
 }
 
@@ -1580,6 +1596,42 @@ final class BridgeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return nil
     }
 
+    private func isActiveWebAITab(rules: BridgeRules) -> (active: Bool, site: String) {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let bid = front.bundleIdentifier,
+              rules.effectiveWebBrowserBundleIDs.contains(bid) else {
+            return (false, "")
+        }
+        let url = URL(fileURLWithPath: rules.effectiveWebFocusFile)
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let active = obj["active"] as? Bool, active else {
+            return (false, "")
+        }
+        let ts = (obj["ts"] as? NSNumber)?.doubleValue ?? 0
+        guard Date().timeIntervalSince1970 - ts < 30.0 else {
+            return (false, "")
+        }
+        let site = (obj["site"] as? String) ?? ""
+        return (true, site)
+    }
+
+    private func postWebAction(_ action: String, hubURL: String) {
+        guard let url = URL(string: "\(hubURL)/web-action"),
+              let body = try? JSONSerialization.data(withJSONObject: ["action": action]) else {
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 0.5)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        URLSession.shared.dataTask(with: req) { _, _, err in
+            if let err = err {
+                logMsg("[WebAI] postWebAction(\(action)) err=\(err.localizedDescription)")
+            }
+        }.resume()
+    }
+
     private func updateStatusIcon() {
         let trusted = AXIsProcessTrusted()
         let listen = CGPreflightListenEventAccess()
@@ -1690,17 +1742,32 @@ final class BridgeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rules = RulesManager.shared.current()
 
         guard let target = currentTargetApp() else {
-            // Outside Antigravity/Codex: media knob and top key (Show Desktop) pass through natively;
-            // bottom key triggers native macOS Lock Screen when nonTargetSideKeyRestore is true.
-            if (type == .keyDown || type == .keyUp) && rules.nonTargetSideKeyRestore {
+            // Outside Antigravity/Codex: media knob always passes through to macOS volume.
+            // If Chrome / Ego Lite has an active Gemini or ChatGPT tab, route Top/Bottom side keys to web-action.
+            // Otherwise Top key passes through (Show Desktop) and Bottom key triggers native macOS Lock Screen.
+            if type == .keyDown || type == .keyUp {
                 let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-                if keyCode == rules.bottomKeyCode {
-                    if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-                        axQueue.async {
-                            lockScreenNative()
+                if keyCode == rules.topKeyCode || keyCode == rules.bottomKeyCode {
+                    let web = isActiveWebAITab(rules: rules)
+                    if web.active {
+                        if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                            let actionName = (keyCode == rules.topKeyCode) ? rules.topAction : rules.bottomAction
+                            let hubURL = rules.effectiveWebHubURL
+                            logMsg("[WebAI:\(web.site)] keyCode=\(keyCode) -> action=\(actionName)")
+                            axQueue.async {
+                                self.postWebAction(actionName, hubURL: hubURL)
+                            }
                         }
+                        return nil
                     }
-                    return nil
+                    if keyCode == rules.bottomKeyCode && rules.nonTargetSideKeyRestore {
+                        if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                            axQueue.async {
+                                lockScreenNative()
+                            }
+                        }
+                        return nil
+                    }
                 }
             }
             return Unmanaged.passUnretained(event)
