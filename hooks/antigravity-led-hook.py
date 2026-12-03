@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.request
 
 def resolve_led_bin() -> str:
     candidates = [
@@ -22,6 +23,7 @@ def resolve_led_bin() -> str:
 
 
 LED_BIN = resolve_led_bin()
+HUB_STATE_URL = os.environ.get("YOGO_HUB_URL", "http://127.0.0.1:17575") + "/state"
 LOGS_DIR = os.path.expanduser("~/Library/Logs")
 STATE_FILE = os.path.join(LOGS_DIR, "YogoLED.state")
 PID_FILE = os.path.join(LOGS_DIR, "YogoLED.pid")
@@ -130,6 +132,28 @@ def detect_waiting_confirmation(transcript_path: str) -> bool:
 
 
 def emit_led(state: str, event: str) -> None:
+    try:
+        req = urllib.request.Request(
+            HUB_STATE_URL,
+            data=json.dumps({
+                "source": "antigravity",
+                "state": state,
+                "detail": event,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=0.35) as resp:
+            if resp.status == 200:
+                body = resp.read().decode("utf-8", errors="ignore").strip()
+                os.makedirs(LOGS_DIR, exist_ok=True)
+                with open(STATE_FILE, "w", encoding="utf-8") as fh:
+                    fh.write(state)
+                log_line(f"event={event} state={state} via=hub out={body[:180]}")
+                return
+    except Exception:
+        pass
+
     try:
         os.makedirs(LOGS_DIR, exist_ok=True)
         prev = ""
