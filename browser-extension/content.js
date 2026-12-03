@@ -7,6 +7,7 @@
       : "";
 
   if (!SITE) return;
+  document.documentElement.dataset.yogoBridge = SITE;
 
   function isVisible(el) {
     if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") return false;
@@ -32,8 +33,11 @@
       return queryFirst([
         'button[aria-label*="Stop" i]',
         'button[aria-label*="停止"]',
+        'button[aria-label*="取消"]',
         'button.send-button.stop',
+        'button .stop-icon',
         'mat-icon[fonticon="stop"]',
+        'mat-icon[fonticon="stop_circle"]',
         'mat-icon[data-mat-icon-name="stop"]',
       ]);
     }
@@ -68,8 +72,12 @@
         'button[aria-label*="麦克风"]',
         'button[aria-label*="语音"]',
         'button[aria-label*="Voice" i]',
+        'button[aria-label*="Live" i]',
+        'button[aria-label*="实时对话"]',
         'mat-icon[fonticon="mic"]',
         'mat-icon[data-mat-icon-name="mic"]',
+        'mat-icon[fonticon="gemini_live"]',
+        'mat-icon[data-mat-icon-name="gemini_live"]',
       ]);
     }
     return queryFirst([
