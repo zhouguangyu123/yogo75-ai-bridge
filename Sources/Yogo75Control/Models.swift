@@ -35,6 +35,18 @@ struct StateLedStyle: Codable, Equatable {
             || (kind == "static" && (colorMode == "rainbow" || colorMode == "neon" || motionStyle != "normal"))
             || (kind == "custom" && (customFrames.count > 1 || motionStyle != "normal"))
     }
+    var isBlankCustom: Bool {
+        kind == "custom" && editableFrames.allSatisfy { frame in frame.allSatisfy { $0 == "#000000" } }
+    }
+    var isPresetOff: Bool {
+        kind == "preset" && presetMode == 0
+    }
+    var usesPalette: Bool {
+        kind == "effect" || kind == "static" || kind == "random"
+    }
+    var usesPresetPrimaryColor: Bool {
+        kind == "preset" && presetMode != 6 && presetMode != 0
+    }
 
     static func defaultStyle(for state: String) -> Self {
         switch state {
@@ -62,11 +74,10 @@ struct StateLedStyle: Codable, Equatable {
 
     mutating func roll() {
         func another(_ choices: [Choice], excluding id: String) -> String {
-            choices.filter { $0.id != id }.randomElement()!.id
+            choices.filter { $0.id != id }.randomElement()?.id ?? id
         }
-        if colorMode == "custom" { colorMode = "signature" }
         if kind == "preset" {
-            presetMode = Int(another(presets.filter { $0.id != "0" }, excluding: String(presetMode)))!
+            presetMode = Int(another(presets.filter { $0.id != "0" }, excluding: String(presetMode))) ?? presetMode
             return
         }
         switch kind {
@@ -118,6 +129,16 @@ enum LightingCandidate: Equatable {
         pool.filter { $0 != current }.randomElement() ?? pool[0]
     }
 
+    // A random first pick identifies a reproducible preview cycle on both sides of the process boundary.
+    static func nextPreview(in pool: [Self], after current: Self) -> Self {
+        func order(_ item: Self) -> UInt64 {
+            item.id.utf8.reduce(0xcbf29ce484222325) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
+        }
+        let cycle = pool.sorted { order($0) < order($1) }
+        let index = cycle.firstIndex(of: current) ?? -1
+        return cycle[(index + 1) % cycle.count]
+    }
+
     func applying(to source: StateLedStyle) -> StateLedStyle {
         var style = source
         switch self {
@@ -136,7 +157,7 @@ extension StateLedStyle {
     init(from decoder: Decoder) throws {
         // Dictionary entries inherit their own state's defaults. A standalone preview starts with running's style.
         self = Self.defaultStyle(for: decoder.codingPath.last?.stringValue ?? "running")
-        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard let c = try? decoder.container(keyedBy: CodingKeys.self) else { return }
         let mode = try? c.decode(String.self, forKey: .colorMode)
         colorMode = mode.flatMap { ["signature", "rainbow", "neon", "custom"].contains($0) ? $0 : nil } ?? "custom"
         if let name = try? c.decode(String.self, forKey: .kind), ["effect", "static", "random", "preset", "custom"].contains(name) {
@@ -200,7 +221,8 @@ extension LedConfig {
     }
 
     mutating func shuffleLighting() {
-        let targets = stateChoices.map(\.id)
+        // Only shuffle the 5 active AI states; preserve "idle" so onboard 0x06 / Fn+Right Shift battery display stays intact.
+        let targets = stateChoices.map(\.id).filter { $0 != "idle" }
         // A static logo and its animated counterpart count as the same design.
         var designs = Set<Substring>()
         let candidates = LightingCandidate.pool("all30").shuffled().filter { item in
@@ -212,20 +234,57 @@ extension LedConfig {
         for (index, id) in targets.enumerated() {
             var style = candidates[index].applying(to: states[id] ?? .defaultStyle(for: id))
             style.colorMode = modes[index % modes.count]
+            style.brightness = max(style.brightness, 70)
             states[id] = style
         }
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        successIdleSec = max(0, try c.decodeIfPresent(Int.self, forKey: .successIdleSec) ?? 180)
-        alertIdleSec = max(1, try c.decodeIfPresent(Int.self, forKey: .alertIdleSec) ?? 600)
-        runningMaxSec = max(1, try c.decodeIfPresent(Int.self, forKey: .runningMaxSec) ?? 1800)
-        fps = clamp(try c.decodeIfPresent(Int.self, forKey: .fps) ?? 8, to: 1...20)
-        states = try c.decodeIfPresent([String: StateLedStyle].self, forKey: .states) ?? [:]
+        successIdleSec = clamp((try? c.decode(Int.self, forKey: .successIdleSec)) ?? 180, to: 0...86400)
+        alertIdleSec = clamp((try? c.decode(Int.self, forKey: .alertIdleSec)) ?? 600, to: 1...86400)
+        runningMaxSec = clamp((try? c.decode(Int.self, forKey: .runningMaxSec)) ?? 1800, to: 1...86400)
+        fps = clamp((try? c.decode(Int.self, forKey: .fps)) ?? 8, to: 1...20)
+        states = (try? c.decode([String: StateLedStyle].self, forKey: .states)) ?? [:]
         for state in stateChoices where states[state.id] == nil {
             states[state.id] = .defaultStyle(for: state.id)
         }
+    }
+}
+
+// The hub replaces individual state styles atomically. Use the same granularity for local rebases.
+struct LedChanges {
+    private static let globals: [(String, WritableKeyPath<LedConfig, Int>)] = [
+        ("fps", \.fps), ("successIdleSec", \.successIdleSec),
+        ("alertIdleSec", \.alertIdleSec), ("runningMaxSec", \.runningMaxSec)
+    ]
+    private var values: [String: Int] = [:]
+    private let states: [String: StateLedStyle]
+
+    init(_ edited: LedConfig, since base: LedConfig) {
+        for (key, path) in Self.globals where edited[keyPath: path] != base[keyPath: path] {
+            values[key] = edited[keyPath: path]
+        }
+        states = edited.states.filter { base.states[$0.key] != $0.value }
+    }
+    var keys: Set<String> { Set(values.keys).union(states.keys.map { "states." + $0 }) }
+
+    func applying(to current: LedConfig, excluding: Set<String> = []) -> LedConfig {
+        var result = current
+        for (key, path) in Self.globals where !excluding.contains(key) {
+            if let value = values[key] { result[keyPath: path] = value }
+        }
+        for (state, value) in states where !excluding.contains("states." + state) {
+            result.states[state] = value
+        }
+        return result
+    }
+    func requestBody(baseRevision: Int) throws -> Data {
+        var patch: [String: Any] = values
+        if !states.isEmpty {
+            patch["states"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(states))
+        }
+        return try JSONSerialization.data(withJSONObject: ["patch": patch, "baseRevision": baseRevision])
     }
 }
 
@@ -248,6 +307,8 @@ struct Health: Codable {
     }
     let ok: Bool
     let ledBin, resolved, winner, lastEmitted: String
+    let output: String?
+    let ledRevision: Int?
     let daemonAlive: Bool
     let hardware: Hardware
     let hubConfig: HubConfig

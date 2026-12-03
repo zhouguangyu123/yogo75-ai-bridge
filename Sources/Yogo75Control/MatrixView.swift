@@ -686,28 +686,48 @@ struct MatrixPreview<Content: View>: View {
     let style: StateLedStyle
     var rerollSeed = 0
     var paused = false
+    var rotationStart = 0
+    var onCandidateChange: ((String) -> Void)?
     @ViewBuilder let content: (StateLedStyle) -> Content
     @ViewState private var candidate: LightingCandidate?
 
     var body: some View {
-        content(style.kind == "random" ? (candidate ?? .effect(.geminiStar)).applying(to: style) : style)
+        content(style.kind == "random" ? (candidate ?? LightingCandidate.pool(style.randomPool)[0]).applying(to: style) : style)
             .onChange(of: rerollSeed) { _ in pickCandidate() }
             .onChange(of: style.randomPool) { _ in pickCandidate() }
-            .onAppear { if candidate == nil { pickCandidate() } }
-            .task(id: "\(style.kind)/\(style.randomPool)/\(style.randomSwitchSec)/\(rerollSeed)/\(paused)") {
+            .task(id: "\(style.kind)/\(style.randomPool)/\(style.randomSwitchSec)/\(rerollSeed)/\(paused)/\(rotationStart)") {
                 guard style.kind == "random" else { return }
-                if candidate == nil { pickCandidate() }
+                if let candidate, LightingCandidate.pool(style.randomPool).contains(candidate) {
+                    onCandidateChange?(candidate.id)
+                } else { pickCandidate() }
                 guard !paused, style.randomSwitchSec > 0 else { return }
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(style.randomSwitchSec)) } catch { return }
-                    pickCandidate()
+                    pickCandidate(rotating: true)
                 }
             }
     }
 
-    private func pickCandidate() {
+    private func pickCandidate(rotating: Bool = false) {
         guard style.kind == "random" else { return }
-        candidate = LightingCandidate.pick(from: LightingCandidate.pool(style.randomPool), excluding: candidate)
+        let pool = LightingCandidate.pool(style.randomPool)
+        let next = rotating ? candidate.map { LightingCandidate.nextPreview(in: pool, after: $0) } : nil
+        let selection = next ?? LightingCandidate.pick(from: pool, excluding: candidate)
+        candidate = selection
+        onCandidateChange?(selection.id)
+    }
+}
+
+/// Compact animated face used by palette tiles; shares the paused timeline semantics of LiveMatrix.
+struct AnimatedMatrixFace: View {
+    let style: StateLedStyle
+    var paused = false
+
+    var body: some View {
+        let renderer = FrameRenderer(style)
+        PreviewTimeline(animated: style.isAnimated, paused: paused) { t in
+            MatrixFace(pixels: renderer.frame(at: t))
+        }
     }
 }
 

@@ -9,22 +9,20 @@ private let wireless24gPID = 0x11FF   // 4607 (2.4G dongle, 32-byte HID)
 private let targetUsagePage = 0xFF60  // 65376
 private let targetUsage = 0x0061      // 97
 
+private let executableURL = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).standardizedFileURL
 private let configPath: String = {
-    let fm = FileManager.default
     if let path = ProcessInfo.processInfo.environment["YOGO_LED_CONFIG"], !path.isEmpty {
-        return (path as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: path).standardizedFileURL.path
     }
-    let support = fm.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/YogoAIBridge/led-config.json")
-    if fm.fileExists(atPath: support.path) { return support.path }
-    if let sibling = Bundle.main.executableURL?.resolvingSymlinksInPath()
-        .deletingLastPathComponent().appendingPathComponent("led-config.json"),
-       fm.fileExists(atPath: sibling.path) { return sibling.path }
-    return support.path
+    let sibling = executableURL.deletingLastPathComponent().appendingPathComponent("led-config.json").path
+    if FileManager.default.fileExists(atPath: sibling) { return sibling }
+    return (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/YogoAIBridge/led-config.json")
 }()
+private let hubManaged = ProcessInfo.processInfo.environment["YOGO_HUB_MANAGED"] == "1"
 private let logsDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs")
 private let pidFilePath = (logsDir as NSString).appendingPathComponent("YogoLED.pid")
 private let stateFilePath = (logsDir as NSString).appendingPathComponent("YogoLED.state")
+private let writerLockPath = (logsDir as NSString).appendingPathComponent("YogoLED.lock")
 
 private var shouldStopFlag: sig_atomic_t = 0
 
@@ -197,11 +195,12 @@ private enum LEDState: String, CodingKey {
         }
     }
 
-    func idleDelay(in config: LedConfig) -> TimeInterval? {
+    func idleDelay(in config: LedConfig) -> Int? {
+        guard !hubManaged else { return nil }
         switch self {
-        case .thinking, .running: return Double(config.runningMaxSec)
-        case .confirm, .error: return Double(config.alertIdleSec)
-        case .success: return config.successIdleSec > 0 ? Double(config.successIdleSec) : nil
+        case .thinking, .running: return config.runningMaxSec
+        case .confirm, .error: return config.alertIdleSec
+        case .success: return config.successIdleSec > 0 ? config.successIdleSec : nil
         case .idle, .off: return nil
         }
     }
@@ -270,6 +269,16 @@ private enum LightingCandidate: Equatable {
     // All four catalogs are nonempty. Exclude the previous item even on a manual reroll.
     static func pick(from pool: [Self], excluding current: Self? = nil) -> Self {
         pool.filter { $0 != current }.randomElement() ?? pool[0]
+    }
+
+    // A random first pick identifies a reproducible preview cycle on both sides of the process boundary.
+    static func nextPreview(in pool: [Self], after current: Self) -> Self {
+        func order(_ item: Self) -> UInt64 {
+            item.id.utf8.reduce(0xcbf29ce484222325) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
+        }
+        let cycle = pool.sorted { order($0) < order($1) }
+        let index = cycle.firstIndex(of: current) ?? -1
+        return cycle[(index + 1) % cycle.count]
     }
 
     func applying(to source: StateLedStyle) -> StateLedStyle {
@@ -346,10 +355,15 @@ extension LedConfig {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        successIdleSec = max(0, (try? c.decode(Int.self, forKey: .successIdleSec)) ?? successIdleSec)
-        alertIdleSec = max(1, (try? c.decode(Int.self, forKey: .alertIdleSec)) ?? alertIdleSec)
-        runningMaxSec = max(1, (try? c.decode(Int.self, forKey: .runningMaxSec)) ?? runningMaxSec)
-        fps = clamp((try? c.decode(Int.self, forKey: .fps)) ?? fps, to: 1...20)
+        func bounded(_ key: CodingKeys, _ bounds: ClosedRange<Int>, _ fallback: Int) -> Int {
+            if let n = try? c.decode(Int.self, forKey: key) { return clamp(n, to: bounds) }
+            guard let n = try? c.decode(Double.self, forKey: key), n.isFinite, n.rounded() == n else { return fallback }
+            return Int(clamp(n, to: Double(bounds.lowerBound)...Double(bounds.upperBound)))
+        }
+        successIdleSec = bounded(.successIdleSec, 0...86400, successIdleSec)
+        alertIdleSec = bounded(.alertIdleSec, 1...86400, alertIdleSec)
+        runningMaxSec = bounded(.runningMaxSec, 1...86400, runningMaxSec)
+        fps = bounded(.fps, 1...20, fps)
         if let entries = try? c.nestedContainer(keyedBy: LEDState.self, forKey: .states) {
             var styles: [String: StateLedStyle] = [:]
             for state in entries.allKeys where state != .off {
@@ -675,21 +689,28 @@ private final class YogoHIDConnection {
         return sendAndWaitAck(packet: pkt).map { _ in () }
     }
 
-    func readLiveConfig64() -> [UInt8] {
-        var buf64 = defaultConfig56 + [UInt8](repeating: 0, count: 8)
-        guard let det = detected else { return buf64 }
-
+    /// Reads the live config block. Returns nil if any chunk fails so callers never write back guessed bytes.
+    /// `length` is how many bytes were actually read (wired 56, 2.4G 64); bytes beyond it must not be rewritten.
+    func readLiveConfig() -> (buf: [UInt8], length: Int)? {
+        guard let det = detected else { return nil }
+        var buf64 = [UInt8](repeating: 0, count: 64)
+        var length = 0
         let reqs = makeReadConfigPackets(maxDataLen: det.maxDataLen, reportSize: det.reportSize, nextSeq: nextSeq)
         for req in reqs {
             guard case .success(let reply) = sendAndWaitAck(packet: req.packet),
                   reply.count >= 8 + req.len else {
-                return defaultConfig56 + [UInt8](repeating: 0, count: 8)
+                return nil
             }
             for i in 0..<req.len where (req.offset + i) < 64 {
                 buf64[req.offset + i] = reply[8 + i]
             }
+            length = max(length, min(64, req.offset + req.len))
         }
-        return buf64
+        return length > 0 ? (buf64, length) : nil
+    }
+
+    func readLiveConfig64() -> [UInt8] {
+        readLiveConfig()?.buf ?? (defaultConfig56 + [UInt8](repeating: 0, count: 8))
     }
 
     func setPresetMode(
@@ -705,7 +726,10 @@ private final class YogoHIDConnection {
             return .failure(HIDError(message: "HID device not opened"))
         }
         if case .failure(let err) = unlockSession() { return .failure(err) }
-        var buf64 = readLiveConfig64()
+        guard let live = readLiveConfig() else {
+            return .failure(HIDError(message: "0x14 config read failed; refusing to overwrite keyboard backlight config"))
+        }
+        var buf64 = live.buf
 
         // end_sync_dot / prepare (0x3D)
         var pPrep = [UInt8](repeating: 0, count: det.reportSize)
@@ -714,10 +738,10 @@ private final class YogoHIDConnection {
 
         if preserveModeColors {
             buf64[30] = mode
-            buf64[31] = max(buf64[31], 0x5A)
+            buf64[31] = clamp(brightness, to: 10...100)
         } else {
             buf64[30] = mode
-            buf64[31] = brightness
+            buf64[31] = min(brightness, 100)
             buf64[32] = speed
             buf64[33] = 0x00
             buf64[34] = 0x01 // custom RGB enabled
@@ -726,7 +750,9 @@ private final class YogoHIDConnection {
             buf64[37] = b
         }
 
+        // Only rewrite bytes we actually read back (wired reads 56 bytes; never zero the unread tail).
         let writePkts = makeWriteConfigPackets(buf64: buf64, maxDataLen: det.maxDataLen, reportSize: det.reportSize, nextSeq: nextSeq)
+            .filter { Int($0[2]) | (Int($0[3]) << 8) < live.length }
         for pkt in writePkts {
             if case .failure(let err) = sendAndWaitAck(packet: pkt) { return .failure(err) }
         }
@@ -1156,7 +1182,19 @@ private extension YogoHIDConnection {
                                  speed: UInt8(style.speed), r: r, g: g, b: b,
                                  preserveModeColors: style.presetMode == 6)
         }
-        return unlockSession().flatMap { sendLiveFrame(FrameRenderer(style).frame(at: 0)) }
+        return unlockSession().flatMap {
+            if let live = readLiveConfig()?.buf, live[30] == 0x00 || live[31] == 0x00 {
+                if case .failure(let err) = setPresetMode(
+                    mode: live[30] == 0x00 ? 0x06 : live[30],
+                    brightness: max(live[31], 0x5A),
+                    speed: live[32], r: live[35], g: live[36], b: live[37],
+                    preserveModeColors: true
+                ) {
+                    return .failure(err)
+                }
+            }
+            return sendLiveFrame(FrameRenderer(style).frame(at: 0))
+        }
     }
 }
 
@@ -1165,31 +1203,93 @@ private func writeStateFile(_ state: String) {
     try? state.write(toFile: stateFilePath, atomically: true, encoding: .utf8)
 }
 
-private func writePidFile() {
-    try? FileManager.default.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
-    try? "\(getpid())\n".write(toFile: pidFilePath, atomically: true, encoding: .utf8)
+private func writePidFile(_ pid: pid_t) throws {
+    try "\(pid)\n".write(toFile: pidFilePath, atomically: true, encoding: .utf8)
 }
 
-private func removePidFileIfSelf() {
-    guard let raw = try? String(contentsOfFile: pidFilePath, encoding: .utf8),
-          let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-          pid == getpid() else {
-        return
+private func registeredPID() -> pid_t? {
+    guard let raw = try? String(contentsOfFile: pidFilePath, encoding: .utf8) else { return nil }
+    return pid_t(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+}
+
+/// Guards against PID reuse: only signal a process whose executable is actually yogo-led.
+private func isYogoLedProcess(_ pid: Int32) -> Bool {
+    var buf = [CChar](repeating: 0, count: 4096)
+    let n = proc_pidpath(pid, &buf, UInt32(buf.count))
+    guard n > 0 else { return false }
+    let path = String(cString: buf)
+    guard path == executableURL.resolvingSymlinksInPath().path || path.hasSuffix("/yogo-led") else { return false }
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout.size(ofValue: info))
+    return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) != size || info.pbi_status != UInt32(SZOMB)
+}
+
+private final class LEDFileLock {
+    private let fd: Int32
+
+    init(_ path: String) throws {
+        fd = Darwin.open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        if fd < 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
     }
-    try? FileManager.default.removeItem(atPath: pidFilePath)
-}
 
-private func stopExistingDaemon() {
-    if let raw = try? String(contentsOfFile: pidFilePath, encoding: .utf8),
-       let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-       pid > 1, pid != getpid(), kill(pid, 0) == 0 {
-        kill(pid, SIGTERM)
-        for _ in 0..<13 {
-            usleep(20_000)
-            if kill(pid, 0) != 0 { break }
+    @discardableResult func acquire(nonblocking: Bool = false) throws -> Bool {
+        while flock(fd, LOCK_EX | (nonblocking ? LOCK_NB : 0)) != 0 {
+            if errno == EINTR { continue }
+            if nonblocking && errno == EWOULDBLOCK { return false }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
+        return true
     }
-    try? FileManager.default.removeItem(atPath: pidFilePath)
+
+    func unlock() { _ = flock(fd, LOCK_UN) }
+    deinit { Darwin.close(fd) }
+}
+
+// Serialize the interval between releasing the HID lock and registering a child.
+private func withHandoff<T>(_ body: () throws -> T) throws -> T {
+    try FileManager.default.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
+    let gate = try LEDFileLock(writerLockPath + ".handoff")
+    try gate.acquire()
+    defer { gate.unlock() }
+    return try body()
+}
+
+// Returns with the HID lock held. Also wait out an older daemon which predates flock.
+private func stopExistingDaemon(_ writer: LEDFileLock) throws {
+    let old = registeredPID().flatMap { $0 > 1 && $0 != getpid() && isYogoLedProcess($0) ? $0 : nil }
+    func send(_ sig: Int32, to pid: pid_t) throws {
+        if kill(pid, sig) != 0 && errno != ESRCH { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    }
+    if let old { try send(SIGTERM, to: old) }
+    let start = ProcessInfo.processInfo.systemUptime
+    let deadline = start + 2
+    var locked = false
+    var escalated = false
+    while true {
+        if !locked { locked = try writer.acquire(nonblocking: true) }
+        let oldActive = old.map { registeredPID() == $0 && isYogoLedProcess($0) } ?? false
+        if locked && !oldActive { break }
+        if oldActive, let old, !escalated, ProcessInfo.processInfo.systemUptime >= deadline {
+            try send(SIGKILL, to: old)
+            escalated = true
+        }
+        // Never hang forever on a lock held by an unregistered writer.
+        if ProcessInfo.processInfo.systemUptime - start > 6 {
+            if locked { writer.unlock() }
+            throw HIDError(message: "HID writer lock busy (another yogo-led instance did not exit)")
+        }
+        usleep(20_000)
+    }
+    if registeredPID() != nil { try FileManager.default.removeItem(atPath: pidFilePath) }
+}
+
+private func withCommandWriter(_ body: (LEDFileLock) throws -> Void) throws {
+    try withHandoff {
+        let writer = try LEDFileLock(writerLockPath)
+        try stopExistingDaemon(writer)
+        defer { writer.unlock() }
+        try body(writer)
+    }
 }
 
 private func installSignalHandlers() {
@@ -1198,8 +1298,8 @@ private func installSignalHandlers() {
     signal(SIGINT) { _ in shouldStopFlag = 1 }
 }
 
-private func spawnDetached(args: [String]) {
-    let exePath = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+private func spawnDetached(args: [String], releasing writer: LEDFileLock, previewStyle: StateLedStyle? = nil) throws {
+    let exePath = executableURL.path
     let argvStrings = [exePath] + args
     var cArgs: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
     cArgs.append(nil)
@@ -1207,7 +1307,16 @@ private func spawnDetached(args: [String]) {
         for ptr in cArgs where ptr != nil { free(ptr) }
     }
 
-    let envStrings = ["YOGO_LED_CONFIG=\(configPath)", "HOME=\(NSHomeDirectory())", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+    var envStrings = ["HOME=\(NSHomeDirectory())", "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                      "YOGO_LED_CHILD=1", "YOGO_LED_CONFIG=\(configPath)"]
+    if let managed = ProcessInfo.processInfo.environment["YOGO_HUB_MANAGED"] {
+        envStrings.append("YOGO_HUB_MANAGED=\(managed)")
+    }
+    // The caller may replace or unlink the preview file as soon as the launcher returns.
+    if let previewStyle {
+        let json = try JSONEncoder().encode(previewStyle)
+        envStrings.append("YOGO_LED_PREVIEW_STYLE=" + String(decoding: json, as: UTF8.self))
+    }
     var cEnv: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) }
     cEnv.append(nil)
     defer {
@@ -1227,7 +1336,10 @@ private func spawnDetached(args: [String]) {
     defer { posix_spawnattr_destroy(&attr) }
 
     var childPid: pid_t = 0
-    _ = posix_spawn(&childPid, exePath, &fileActions, &attr, &cArgs, &cEnv)
+    writer.unlock()
+    let rc = posix_spawn(&childPid, exePath, &fileActions, &attr, &cArgs, &cEnv)
+    guard rc == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(rc)) }
+    try writePidFile(childPid)
 }
 
 private func wait(until deadline: TimeInterval) {
@@ -1242,26 +1354,22 @@ private struct FramePlayback {
     let style: StateLedStyle
     let pool: [LightingCandidate]
     let switchInterval: TimeInterval
+    let preview: Bool
     private(set) var candidate: LightingCandidate?
     private(set) var nextSwitchElapsed: TimeInterval
     private(set) var candidateStart: TimeInterval = 0
     private(set) var renderer: FrameRenderer
     private(set) var activeStyle: StateLedStyle
 
-    init(_ style: StateLedStyle, initialID: String? = nil, previewDuration: TimeInterval? = nil) {
+    init(_ style: StateLedStyle, initialID: String? = nil, preview: Bool = false) {
         self.style = style
+        self.preview = preview
         pool = style.kind == "random" ? LightingCandidate.pool(style.randomPool) : []
         if !pool.isEmpty {
             candidate = pool.first { $0.id == initialID } ?? LightingCandidate.pick(from: pool)
         }
         let seconds = Double(style.randomSwitchSec)
-        if pool.isEmpty {
-            switchInterval = .infinity
-        } else if let duration = previewDuration {
-            switchInterval = seconds == 0 ? 2.5 : min(seconds, max(2, duration / 2))
-        } else {
-            switchInterval = seconds == 0 ? .infinity : seconds
-        }
+        switchInterval = pool.isEmpty || seconds == 0 ? .infinity : seconds
         nextSwitchElapsed = switchInterval
         activeStyle = candidate?.applying(to: style) ?? style
         renderer = FrameRenderer(activeStyle)
@@ -1269,7 +1377,8 @@ private struct FramePlayback {
 
     mutating func rotateIfDue(at elapsed: TimeInterval) -> Bool {
         guard elapsed >= nextSwitchElapsed else { return false }
-        let next = LightingCandidate.pick(from: pool, excluding: candidate)
+        let shared = preview ? candidate.map { LightingCandidate.nextPreview(in: pool, after: $0) } : nil
+        let next = shared ?? LightingCandidate.pick(from: pool, excluding: candidate)
         candidate = next
         activeStyle = next.applying(to: style)
         renderer = FrameRenderer(activeStyle)
@@ -1280,13 +1389,13 @@ private struct FramePlayback {
 }
 
 private func renderFrames(_ style: StateLedStyle, on conn: YogoHIDConnection, fps: Int,
-                          duration: TimeInterval?, preview: Bool = false, initialID: String? = nil,
+                          duration: TimeInterval?, initialID: String? = nil, preview: Bool = false,
                           alreadyApplied: Bool = false) throws {
-    var playback = FramePlayback(style, initialID: initialID, previewDuration: preview ? duration : nil)
+    var playback = FramePlayback(style, initialID: initialID, preview: preview)
     let start = ProcessInfo.processInfo.systemUptime
     let deadline = duration.map { start + $0 } ?? .infinity
     var lastSent: [RGB]? = alreadyApplied ? playback.renderer.frame(at: 0) : nil
-    var nextUnlock = playback.activeStyle.isAnimated ? start + 6.0 : .infinity
+    var nextUnlock = playback.activeStyle.isAnimated ? start + 3.0 : .infinity
     var nextFrame = (alreadyApplied && !playback.activeStyle.isAnimated) ? .infinity : start
 
     if !alreadyApplied {
@@ -1301,20 +1410,28 @@ private func renderFrames(_ style: StateLedStyle, on conn: YogoHIDConnection, fp
         if rotated {
             lastSent = nil
             nextFrame = now
-            nextUnlock = playback.activeStyle.isAnimated ? now + 6.0 : .infinity
+            nextUnlock = playback.activeStyle.isAnimated ? now + 3.0 : .infinity
             _ = conn.unlockSession()
         } else if playback.activeStyle.isAnimated && now >= nextUnlock {
             _ = conn.unlockSession()
-            nextUnlock = now + 6.0
+            nextUnlock = now + 3.0
         }
         guard shouldStopFlag == 0 else { return }
         if rotated || now >= nextFrame {
             let pixels = playback.renderer.frame(at: elapsed - playback.candidateStart)
+            var sentOK = true
             if lastSent == nil || !pixels.elementsEqual(lastSent!, by: ==) {
-                _ = conn.sendLiveFrame(pixels)
-                lastSent = pixels
+                // Only record a frame as shown once every chunk is ACKed; otherwise re-unlock and retry soon.
+                if case .success = conn.sendLiveFrame(pixels) {
+                    lastSent = pixels
+                } else {
+                    sentOK = false
+                    _ = conn.unlockSession()
+                }
             }
-            if playback.activeStyle.isAnimated {
+            if !sentOK {
+                nextFrame = now + 0.5
+            } else if playback.activeStyle.isAnimated {
                 let effectiveFps = conn.isWireless ? min(fps, 6) : fps
                 nextFrame = now + 1 / Double(max(1, effectiveFps))
             } else {
@@ -1327,57 +1444,96 @@ private func renderFrames(_ style: StateLedStyle, on conn: YogoHIDConnection, fp
 
 private enum DaemonMode {
     case state(LEDState)
-    case preview(StateLedStyle, duration: TimeInterval)
+    case preview(StateLedStyle, duration: TimeInterval, restore: Bool)
     case waitIdle(seconds: Int)
 }
 
 private func runDaemon(_ mode: DaemonMode, initialID: String? = nil) throws {
-    installSignalHandlers()
-    writePidFile()
-    defer { removePidFileIfSelf() }
-
-    if case .waitIdle(let seconds) = mode {
-        wait(until: ProcessInfo.processInfo.systemUptime + Double(max(1, seconds)))
+    let writer: LEDFileLock? = try withHandoff {
+        let lock = try LEDFileLock(writerLockPath)
+        if ProcessInfo.processInfo.environment["YOGO_LED_CHILD"] == "1" {
+            guard registeredPID() == getpid() else { return nil }
+            try lock.acquire()
+        } else {
+            try stopExistingDaemon(lock)
+        }
+        installSignalHandlers()
+        try writePidFile(getpid())
+        return lock
     }
+    guard let writer else { return }
+    defer {
+        if registeredPID() == getpid() { try? FileManager.default.removeItem(atPath: pidFilePath) }
+        writer.unlock()
+    }
+
     guard shouldStopFlag == 0 else { return }
 
     let cfg = loadConfig()
     let conn = YogoHIDConnection()
-    try conn.open().get()
     defer { conn.close() }
 
     switch mode {
-    case .preview(let style, let duration):
-        try renderFrames(style, on: conn, fps: cfg.fps, duration: duration, preview: true, initialID: initialID, alreadyApplied: true)
-        return
+    case .preview(let style, let duration, let restore):
+        let deadline = ProcessInfo.processInfo.systemUptime + duration
+        if style.needsLiveDaemon {
+            do {
+                try conn.open().get()
+                let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+                try renderFrames(style, on: conn, fps: cfg.fps, duration: remaining, initialID: initialID,
+                                 preview: true, alreadyApplied: true)
+            } catch {
+                if !restore { throw error }
+                // The launcher already applied a frame. Keep the timer if the device briefly disappears.
+            }
+        }
+        guard restore else { return }
+        wait(until: deadline)
     case .state(let st):
+        try conn.open().get()
         let style = cfg.style(for: st)
         let delay = st.idleDelay(in: cfg)
         if style.needsLiveDaemon {
-            try renderFrames(style, on: conn, fps: cfg.fps, duration: delay, initialID: initialID, alreadyApplied: true)
+            try renderFrames(style, on: conn, fps: cfg.fps, duration: delay.map(Double.init), initialID: initialID, alreadyApplied: true)
         } else {
             try conn.apply(style).get()
             if let delay {
-                wait(until: ProcessInfo.processInfo.systemUptime + delay)
+                wait(until: ProcessInfo.processInfo.systemUptime + Double(delay))
             }
         }
         guard delay != nil else { return }
-    case .waitIdle:
-        break
+    case .waitIdle(let seconds):
+        wait(until: ProcessInfo.processInfo.systemUptime + Double(clamp(seconds, to: 0...86400)))
     }
 
-    guard shouldStopFlag == 0 else { return }
-    let idleStyle = cfg.style(for: .idle)
+    guard shouldStopFlag == 0, registeredPID() == getpid() else { return }
+    conn.close()
+    try conn.open().get()
+    let idleConfig = loadConfig()
+    let idleStyle = idleConfig.style(for: .idle)
     let first = FramePlayback(idleStyle)
     try conn.apply(first.activeStyle).get()
     guard shouldStopFlag == 0 else { return }
     writeStateFile(LEDState.idle.rawValue)
     if idleStyle.needsLiveDaemon {
-        try renderFrames(idleStyle, on: conn, fps: cfg.fps, duration: nil, initialID: first.candidate?.id, alreadyApplied: true)
+        try renderFrames(idleStyle, on: conn, fps: idleConfig.fps, duration: nil, initialID: first.candidate?.id, alreadyApplied: true)
     }
 }
 
 private func runSelfTest() throws {
+    // Independent open file descriptions must contend even inside one test process.
+    let testLock = FileManager.default.temporaryDirectory.appendingPathComponent("YogoLED-\(UUID()).lock")
+    defer { try? FileManager.default.removeItem(at: testLock) }
+    let launcher = try LEDFileLock(testLock.path)
+    let child = try LEDFileLock(testLock.path)
+    try launcher.acquire()
+    let overlapped = try child.acquire(nonblocking: true)
+    precondition(!overlapped)
+    launcher.unlock()
+    let handedOff = try child.acquire(nonblocking: true)
+    precondition(handedOff)
+    child.unlock()
+
     var sequence: UInt8 = 0x10
     func next() -> UInt8 {
         defer { sequence &+= 1 }
@@ -1543,11 +1699,23 @@ private func runSelfTest() throws {
         precondition(pixels.count == 36 && pixels.contains { $0 != black }, item.id)
         precondition(playback.rotateIfDue(at: 12) && playback.candidate != item)
     }
+    var linked = FramePlayback(random, initialID: "logo_gemini", preview: true)
+    var seen = Set<String>()
+    for step in 1...linked.pool.count {
+        precondition(seen.insert(linked.candidate!.id).inserted)
+        precondition(linked.rotateIfDue(at: Double(step * random.randomSwitchSec)))
+    }
+    precondition(linked.candidate?.id == "logo_gemini")
     var fixed = random
     fixed.randomSwitchSec = 0
-    precondition(FramePlayback(fixed).nextSwitchElapsed == .infinity)
-    precondition(FramePlayback(fixed, previewDuration: 5).nextSwitchElapsed == 2.5)
-    precondition(FramePlayback(random, previewDuration: 5).nextSwitchElapsed == 2.5)
+    var fixedPlayback = FramePlayback(fixed, initialID: "logo_gemini", preview: true)
+    precondition(FramePlayback(fixed).nextSwitchElapsed == .infinity && !fixedPlayback.rotateIfDue(at: 86400))
+    precondition(fixedPlayback.candidate?.id == "logo_gemini" && FramePlayback(random).nextSwitchElapsed == 12)
+    let options = PreviewOptions(["5", "logo_gemini", "--no-restore"])
+    precondition(options?.candidateID == "logo_gemini" && options?.duration == 5 && options?.restore == false)
+    precondition(PreviewOptions([])?.restore == !hubManaged && PreviewOptions(["nan"]) == nil)
+    precondition(PreviewOptions([])?.needsDaemon(for: LEDState.idle.defaultStyle) == !hubManaged)
+    precondition(options?.needsDaemon(for: fixed) == true && options?.needsDaemon(for: LEDState.idle.defaultStyle) == false)
     let still = StateLedStyle(kind: "custom")
     precondition(still.needsLiveDaemon && !still.isAnimated && !LEDState.off.defaultStyle.needsLiveDaemon)
 
@@ -1561,6 +1729,10 @@ private func runSelfTest() throws {
     precondition(renderer.frame(at: 1)[0] == (0, 255, 0))
 
     let decoder = JSONDecoder()
+    let bounded = try decoder.decode(LedConfig.self, from: Data(
+        #"{"successIdleSec":9223372036854775807,"alertIdleSec":-1,"runningMaxSec":1e30,"fps":"8"}"#.utf8))
+    precondition(bounded.successIdleSec == 86400 && bounded.alertIdleSec == 1 && bounded.runningMaxSec == 86400 && bounded.fps == 8)
+    precondition(LEDState.success.idleDelay(in: bounded) == (hubManaged ? nil : 86400))
     let legacyJSON = #"{"successIdleSec":7,"alertIdleSec":11,"runningMaxSec":17,"fps":9}"#
     let legacy = try decoder.decode(LedConfig.self, from: Data(legacyJSON.utf8))
     precondition(legacy.successIdleSec == 7 && legacy.alertIdleSec == 11 && legacy.runningMaxSec == 17 && legacy.fps == 9)
@@ -1575,14 +1747,14 @@ private func runSelfTest() throws {
     let currentData = try Data(contentsOf: URL(fileURLWithPath: configPath))
     let current = try decoder.decode(LedConfig.self, from: currentData)
     precondition(current.states != nil, "Expected a v2 states dictionary in \(configPath)")
-    print("SELF_TEST_OK wired=(64B,2pkts) wireless24g=(32B,3pkts) effects=20 statics=40 motions=20 randomPools=60/20/20/40 speed=ok direction=ok rotation=ok legacy=ok custom=ok palettes=4 spectrumEQ=ok")
+    print("SELF_TEST_OK wired=(64B,2pkts) wireless24g=(32B,3pkts) effects=20 statics=40 motions=20 randomPools=60/20/20/40 speed=ok direction=ok rotation=ok legacy=ok custom=ok palettes=4 spectrumEQ=ok flock=ok preview=ok ttl=ok")
 }
 
-private func applyOnce(_ style: StateLedStyle) throws -> (transport: String, candidateArgs: [String]) {
+private func applyOnce(_ style: StateLedStyle, initialID: String? = nil) throws -> (transport: String, candidateArgs: [String]) {
     let conn = YogoHIDConnection()
     try conn.open().get()
     defer { conn.close() }
-    let first = FramePlayback(style)
+    let first = FramePlayback(style, initialID: initialID)
     try conn.apply(first.activeStyle).get()
     return (conn.transportName, first.candidate.map { [$0.id] } ?? [])
 }
@@ -1592,11 +1764,27 @@ private func printJSON(_ value: Any) throws {
     print(String(decoding: data, as: UTF8.self))
 }
 
+private struct PreviewOptions {
+    let duration: TimeInterval
+    let candidateID: String?
+    let restore: Bool
+
+    func needsDaemon(for style: StateLedStyle) -> Bool { style.needsLiveDaemon || restore }
+
+    init?(_ options: [String]) {
+        let positional = options.filter { $0 != "--no-restore" }
+        guard positional.count <= 2, let seconds = TimeInterval(positional.first ?? "5"), seconds.isFinite else { return nil }
+        duration = clamp(seconds, to: 1...15)
+        candidateID = positional.dropFirst().first
+        restore = !hubManaged && !options.contains("--no-restore")
+    }
+}
+
 private func usage() -> Int32 {
     fputs("""
-        Usage: yogo-led [thinking|running|confirm|error|success|idle|off]
+        Usage: yogo-led [thinking|running|confirm|error|success|idle|off|onboard]
                yogo-led --status | --list-effects | --list-statics | --list-motions | --self-test
-               yogo-led --preview-json <path> [durationSec]
+               yogo-led --preview-json <path> [durationSec [candidateId]] [--no-restore]
                yogo-led --daemon <state> | --preview-daemon <path> <durationSec> | --wait-idle <seconds>
 
         """, stderr)
@@ -1620,6 +1808,13 @@ private func runCommand(_ args: [String]) throws -> Int32 {
         try printJSON(StaticPattern.allCases.map(\.rawValue))
     case "--list-effects":
         try printJSON(LEDEffect.allCases.map(\.rawValue))
+    case "onboard", "release":
+        try withCommandWriter { _ in
+            let onboardStyle = StateLedStyle(kind: "preset", effect: "solid_breath", brightness: 90, presetMode: 6)
+            let first = try applyOnce(onboardStyle)
+            writeStateFile(LEDState.idle.rawValue)
+            print("OK ack=0x55 transport=\(first.transport) state=onboard mode=0x6")
+        }
     case "--daemon":
         guard (3...4).contains(args.count), let st = LEDState(rawValue: args[2].lowercased()) else { return usage() }
         try runDaemon(.state(st), initialID: args.dropFirst(3).first)
@@ -1628,37 +1823,44 @@ private func runCommand(_ args: [String]) throws -> Int32 {
         try runDaemon(.waitIdle(seconds: seconds))
     case "--preview-json", "--preview-daemon":
         let isDaemon = command == "--preview-daemon"
-        guard (isDaemon ? (4...5) : (3...4)).contains(args.count),
-              let seconds = TimeInterval(args.count >= 4 ? args[3] : "5"), seconds.isFinite else { return usage() }
-        let duration = clamp(seconds, to: 1...15)
+        guard args.count >= (isDaemon ? 4 : 3), let options = PreviewOptions(Array(args.dropFirst(3))) else { return usage() }
         let path = args[2]
-        if !isDaemon { stopExistingDaemon() }
-        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let data: Data
+        if isDaemon, let json = ProcessInfo.processInfo.environment["YOGO_LED_PREVIEW_STYLE"] {
+            data = Data(json.utf8)
+        } else {
+            data = try Data(contentsOf: URL(fileURLWithPath: path))
+        }
         let style = try JSONDecoder().decode(StateLedStyle.self, from: data)
         if isDaemon {
-            try runDaemon(.preview(style, duration: duration), initialID: args.dropFirst(4).first)
+            try runDaemon(.preview(style, duration: options.duration, restore: options.restore), initialID: options.candidateID)
             return 0
         }
-        let first = try applyOnce(style)
-        if style.needsLiveDaemon {
-            spawnDetached(args: ["--preview-daemon", path, "\(duration)"] + first.candidateArgs)
+        try withCommandWriter { writer in
+            let first = try applyOnce(style, initialID: options.candidateID)
+            if options.needsDaemon(for: style) {
+                let flags = options.restore ? [] : ["--no-restore"]
+                try spawnDetached(args: ["--preview-daemon", path, "\(options.duration)"] + first.candidateArgs + flags,
+                                  releasing: writer, previewStyle: style)
+            }
+            print("OK ack=0x55 transport=\(first.transport) preview=1")
         }
-        print("OK ack=0x55 transport=\(first.transport) preview=1")
     default:
         guard let st = LEDState(rawValue: command) else { return usage() }
-        stopExistingDaemon()
-        let cfg = loadConfig()
-        let style = cfg.style(for: st)
-        let first = try applyOnce(style)
-        writeStateFile(st.rawValue)
-        if style.needsLiveDaemon {
-            spawnDetached(args: ["--daemon", st.rawValue] + first.candidateArgs)
-            print("OK ack=0x55 transport=\(first.transport) state=\(st.rawValue) live=6x6 daemon=spawned")
-        } else if let delay = st.idleDelay(in: cfg) {
-            spawnDetached(args: ["--wait-idle", "\(Int(delay))"])
-            print("OK ack=0x55 transport=\(first.transport) state=\(st.rawValue) mode=0x\(String(style.presetMode, radix: 16)) bright=\(style.brightness) idleIn=\(Int(delay))s")
-        } else {
-            print("OK ack=0x55 transport=\(first.transport) state=\(st.rawValue) kind=\(style.kind)")
+        try withCommandWriter { writer in
+            let cfg = loadConfig()
+            let style = cfg.style(for: st)
+            let first = try applyOnce(style)
+            writeStateFile(st.rawValue)
+            if style.needsLiveDaemon {
+                try spawnDetached(args: ["--daemon", st.rawValue] + first.candidateArgs, releasing: writer)
+                print("OK ack=0x55 transport=\(first.transport) state=\(st.rawValue) live=6x6 daemon=spawned")
+            } else if let delay = st.idleDelay(in: cfg) {
+                try spawnDetached(args: ["--wait-idle", "\(delay)"], releasing: writer)
+                print("OK ack=0x55 transport=\(first.transport) state=\(st.rawValue) mode=0x\(String(style.presetMode, radix: 16)) bright=\(style.brightness) idleIn=\(delay)s")
+            } else {
+                print("OK ack=0x55 transport=\(first.transport) state=\(st.rawValue) kind=\(style.kind)")
+            }
         }
     }
     return 0

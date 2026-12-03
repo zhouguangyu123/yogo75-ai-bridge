@@ -2,17 +2,20 @@ import AppKit
 import ApplicationServices
 import SwiftUI
 
+private struct LEDConflict: Error { let data: Data }
+
 struct HubClient {
     let base: URL
     func request(_ path: String, body: Data? = nil) async throws -> Data {
         var request = URLRequest(url: base.appendingPathComponent(path), cachePolicy: .reloadIgnoringLocalCacheData,
-                                 timeoutInterval: path == "preview" ? 20 : 5)
+                                 timeoutInterval: body != nil && ["preview", "release", "force-state", "led-config"].contains(path) ? 20 : 5)
         if let body {
             request.httpMethod = "POST"
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let (data, response) = try await URLSession.shared.data(for: request)
+        if path == "led-config", (response as? HTTPURLResponse)?.statusCode == 409 { throw LEDConflict(data: data) }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             throw NSError(domain: "YogoHub", code: (response as? HTTPURLResponse)?.statusCode ?? 0,
@@ -42,8 +45,10 @@ struct HubClient {
     @Published var liveSyncing = false
     var suppressLiveSync = false
     private var debounceTask: Task<Void, Never>?
-    private var liveRequest: Task<Void, Never>?
-    private var pendingStyle: StateLedStyle?
+    private var commandChain: Task<Void, Never>?
+    private var commandGeneration = 0
+    private var pendingStyle: (style: StateLedStyle, candidateID: String?)?
+    private var ledRevision: Int?
 
     let client: HubClient
     private var localLanguage: AppLang?
@@ -93,12 +98,17 @@ struct HubClient {
                 let snapshot = try JSONDecoder().decode(Health.self, from: await client.request("health"))
                 health = snapshot
                 if hubReady && !hubSaving && revision == atRevision { acceptHub(snapshot.hubConfig) }
+                if ledReady, !ledSaving, !hasUnsavedLedChanges, let remote = snapshot.ledRevision, remote != ledRevision {
+                    let previous = ledRevision
+                    if let data = try? await client.request("led-config"), previous == ledRevision,
+                       !ledSaving, !hasUnsavedLedChanges { try? acceptLED(data) }
+                }
             } catch { health = nil }
             updateProbe()
         }
     }
     private func updateProbe() {
-        probe.configure(enabled: hubReady && health != nil && hubConfig.axProbeEnabled && trusted,
+        probe.configure(enabled: !suppressLiveSync && hubReady && health != nil && hubConfig.axProbeEnabled && trusted,
                         glic: hubConfig.enabledWebSites["glic"] == true,
                         desktop: hubConfig.enabledDesktopSources["desktop-ai"] == true)
     }
@@ -117,8 +127,7 @@ struct HubClient {
         }
         if !ledReady {
             do {
-                ledConfig = try JSONDecoder().decode(LedConfig.self, from: await client.request("led-config"))
-                appliedLED = ledConfig
+                try acceptLED(await client.request("led-config"))
                 ledReady = true
             } catch { loadError("led-config", error) }
         }
@@ -183,22 +192,75 @@ struct HubClient {
             revision += 1 // Ignore health reads which began during this write.
         }
     }
+    var hasUnsavedLedChanges: Bool { ledReady && ledConfig != appliedLED }
+
+    private func acceptLED(_ data: Data, editsSince base: LedConfig? = nil, conflicts: Set<String>? = nil) throws {
+        let saved = try JSONDecoder().decode(LedConfig.self, from: data)
+        let version = try dictionary(data)["_revision"] as? Int
+        var draft = saved
+        if let base {
+            // A fresh GET after a conflict can include still newer edits from a third client.
+            let excluded = conflicts.map { $0.union(LedChanges(saved, since: base).keys) } ?? []
+            draft = LedChanges(ledConfig, since: base).applying(to: saved, excluding: excluded)
+        }
+        appliedLED = saved
+        ledConfig = draft
+        ledRevision = version
+    }
+
+    private func enqueue(manual: Bool = true, _ command: @escaping @MainActor () async -> Void) {
+        if manual { cancelLiveSync() }
+        let previous = commandChain
+        commandChain = Task {
+            await previous?.value
+            await command()
+        }
+    }
+
+    func discardLedChanges() {
+        guard ledReady else { return }
+        ledConfig = appliedLED
+        notify("已放弃未保存的灯效修改", "Discarded unsaved lighting changes")
+    }
+
     func saveLedConfig() {
         guard ledReady, !ledSaving else { return }
-        guard (1...20).contains(ledConfig.fps), ledConfig.successIdleSec >= 0,
-              ledConfig.alertIdleSec >= 1, ledConfig.runningMaxSec >= 1 else {
+        guard (1...20).contains(ledConfig.fps), (0...86400).contains(ledConfig.successIdleSec),
+              (1...86400).contains(ledConfig.alertIdleSec), (1...86400).contains(ledConfig.runningMaxSec) else {
             notify("请检查帧率和超时时间", "Check FPS and timeout values", error: true); return
         }
-        let config = ledConfig
-        cancelLiveSync()
+        let draft = ledConfig
+        let base = appliedLED
+        let baseRevision = ledRevision
+        var config = ledConfig
+        for (key, var st) in config.states where st != base.states[key] && !st.isPresetOff && st.brightness < 10 {
+            st.brightness = 10
+            config.states[key] = st
+        }
         ledSaving = true
-        Task {
-            await liveRequest?.value
+        enqueue { [self] in
             defer { ledSaving = false; sendPendingStyle() }
             do {
-                let data = try await client.request("led-config", body: JSONEncoder().encode(config))
-                appliedLED = try JSONDecoder().decode(LedConfig.self, from: data)
-                notify("灯效已保存并生效", "Lighting settings applied")
+                let body = try baseRevision.map { try LedChanges(config, since: base).requestBody(baseRevision: $0) }
+                    ?? JSONEncoder().encode(config)
+                let data = try await client.request("led-config", body: body)
+                let ledRc = (try? dictionary(data))?["_ledRc"] as? Int ?? 0
+                try acceptLED(data, editsSince: draft)
+                if ledRc != 0 {
+                    notify("配置已保存，但键盘未响应（检查 2.4G 接收器/有线连接）",
+                           "Saved, but the keyboard did not respond", error: true)
+                } else {
+                    notify("灯效已保存并生效", "Lighting settings applied")
+                }
+            } catch let conflict as LEDConflict {
+                do {
+                    let keys = try dictionary(conflict.data)["_conflicts"] as? [String] ?? []
+                    let latest = (try? await client.request("led-config")) ?? conflict.data
+                    try acceptLED(latest, editsSince: base, conflicts: Set(keys))
+                    cancelLiveSync()
+                    notify("其他窗口已修改此状态，已载入最新配置，请重新调整后保存",
+                           "Another window changed this setting. Latest settings loaded; review your edits and save again.", error: true)
+                } catch { failed(error) }
             } catch { failed(error) }
         }
     }
@@ -226,11 +288,23 @@ struct HubClient {
             } catch { failed(error) }
         }
     }
-    private var forcing: Task<Void, Never>?
+    func releaseToFirmware() {
+        enqueue { [self] in
+            do {
+                let data = try await client.request("release", body: Data("{}".utf8))
+                let result = try dictionary(data)
+                if let led = result["led"] as? [String: Any], let rc = led["rc"] as? Int, rc != 0 {
+                    notify("键盘未响应", "Keyboard did not respond", error: true)
+                } else {
+                    notify("已归还键盘板载原图 · 可按 Fn+右Shift 查电量", "Released to firmware · Fn+Right Shift battery check ready")
+                }
+                tick()
+            } catch { failed(error) }
+        }
+    }
+
     func forceState(_ state: String) {
-        let previous = forcing
-        forcing = Task {
-            await previous?.value
+        enqueue { [self] in
             do {
                 let data = try await client.request("force-state", body: JSONEncoder().encode(["state":state]))
                 let result = try dictionary(data)
@@ -243,18 +317,21 @@ struct HubClient {
             } catch { failed(error) }
         }
     }
-    private func postPreview(_ style: StateLedStyle, duration: Double) async throws {
+    private func postPreview(_ style: StateLedStyle, duration: Double, candidateID: String?) async throws {
         struct Preview: Encodable {
             let style: StateLedStyle
             let durationSec: Double
+            let candidateId: String?
         }
-        let body = try JSONEncoder().encode(Preview(style: style, durationSec: duration))
+        let body = try JSONEncoder().encode(Preview(style: style, durationSec: duration,
+                                                   candidateId: style.kind == "random" ? candidateID : nil))
         _ = try await client.request("preview", body: body)
     }
 
-    func scheduleLiveSync(_ style: StateLedStyle) {
-        guard liveSync, !suppressLiveSync else { return }
-        pendingStyle = style
+    func scheduleLiveSync(_ style: StateLedStyle, candidateID: String? = nil) {
+        // Paused linkage means the firmware owns the screen; browsing styles must not re-grab 0x3C.
+        guard liveSync, !suppressLiveSync, hubConfig.linkageMode != "paused" else { return }
+        pendingStyle = (style, candidateID)
         debounceTask?.cancel()
         debounceTask = Task {
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
@@ -264,38 +341,42 @@ struct HubClient {
         }
     }
 
+    func updateLiveCandidate(_ id: String, for style: StateLedStyle) {
+        if pendingStyle?.style == style { pendingStyle?.candidateID = id }
+    }
+
     private func sendPendingStyle() {
-        guard liveSync, !suppressLiveSync, debounceTask == nil, liveRequest == nil,
-              !ledSaving, !previewing, let style = pendingStyle else { return }
-        pendingStyle = nil
+        guard liveSync, !suppressLiveSync, debounceTask == nil, !liveSyncing,
+              !ledSaving, !previewing, pendingStyle != nil else { return }
         liveSyncing = true
-        liveRequest = Task {
-            do { try await postPreview(style, duration: 12) }
+        let generation = commandGeneration
+        enqueue(manual: false) { [self] in
+            defer { liveSyncing = false; sendPendingStyle() }
+            guard generation == commandGeneration, debounceTask == nil, let pending = pendingStyle else { return }
+            pendingStyle = nil
+            guard liveSync, !suppressLiveSync, hubConfig.linkageMode != "paused" else { return }
+            do { try await postPreview(pending.style, duration: 12, candidateID: pending.candidateID) }
             catch let error as URLError where [.cannotConnectToHost, .notConnectedToInternet, .cannotFindHost].contains(error.code) {
-                if liveSync { notify("实时控灯 · 总线离线", "Live sync · hub offline", error: true) }
+                if generation == commandGeneration && liveSync { notify("实时控灯 · 总线离线", "Live sync · hub offline", error: true) }
             } catch { /* Transient keyboard errors should not interrupt editing. */ }
-            liveRequest = nil
-            liveSyncing = false
-            sendPendingStyle()
         }
     }
 
     func cancelLiveSync() {
+        commandGeneration &+= 1
         debounceTask?.cancel()
         debounceTask = nil
         pendingStyle = nil
         // Keep the flight occupied until the hub acknowledges the submitted preview.
     }
 
-    func previewStyle(_ style: StateLedStyle, durationSec: Double = 6) {
+    func previewStyle(_ style: StateLedStyle, durationSec: Double = 6, candidateID: String? = nil) {
         guard !previewing else { return }
-        cancelLiveSync()
         previewing = true
-        Task {
-            await liveRequest?.value
+        enqueue { [self] in
             defer { previewing = false; sendPendingStyle() }
             do {
-                try await postPreview(style, duration: durationSec)
+                try await postPreview(style, duration: durationSec, candidateID: candidateID)
                 notify("已开始实机试灯", "Keyboard preview started")
             } catch { failed(error) }
         }
@@ -303,9 +384,9 @@ struct HubClient {
 
     private func resource(_ name: String, marker: String? = nil) -> URL? {
         let fm = FileManager.default
-        let override = ProcessInfo.processInfo.environment["YOGO_BRIDGE_HOME"] ?? ""
         let roots: [URL?] = [
-            override.isEmpty ? nil : URL(fileURLWithPath: (override as NSString).expandingTildeInPath),
+            ProcessInfo.processInfo.environment["YOGO_BRIDGE_HOME"].map { URL(fileURLWithPath: $0) },
+            URL(fileURLWithPath: fm.currentDirectoryPath),
             fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("YogoAIBridge"),
             Bundle.main.resourceURL
         ]

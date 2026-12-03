@@ -31,7 +31,7 @@ final class ControlDelegate: NSObject, NSApplicationDelegate {
         let tab = argument("--tab").flatMap(ControlTab.init(rawValue:)) ?? .overview
         let state = tab == .lighting ? stateChoices.first { $0.id == argument("--state") }?.id : nil
         let kind = tab == .lighting ? kindChoices.first { $0.id == argument("--kind") }?.id : nil
-        let colorMode = colorModeChoices.first { $0.id == argument("--color-mode") }?.id
+        let colorMode = tab == .lighting ? colorModeChoices.first { $0.id == argument("--color-mode") }?.id : nil
         let view = ControlCenterView(tab: tab, lightingState: state, lightingKind: kind,
                                      launchColorMode: colorMode).environmentObject(store)
         let host = NSHostingController(rootView: view)

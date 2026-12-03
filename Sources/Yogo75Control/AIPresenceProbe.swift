@@ -8,7 +8,7 @@ final class AIPresenceProbe: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var glic = false
     private var desktop = false
-    private var active: [String: String] = [:]
+    private var active: [String: (state: String, observedAt: TimeInterval)] = [:]
     private var sent: [String: (state: String, at: TimeInterval)] = [:]
     private var sending = false
     private let desktopIDs: Set<String> = [
@@ -42,7 +42,7 @@ final class AIPresenceProbe: @unchecked Sendable {
     private func scan() {
         guard AXIsProcessTrusted() else { stop(); return }
         guard let app = NSWorkspace.shared.frontmostApplication, let bundle = app.bundleIdentifier?.lowercased() else {
-            active.removeAll(); flush(); return
+            flush(); return
         }
         let chrome = bundle == "com.google.chrome" && glic
         let source = chrome ? "web-glic" : "desktop-ai"
@@ -53,22 +53,25 @@ final class AIPresenceProbe: @unchecked Sendable {
         if let object = attribute(process, kAXFocusedWindowAttribute), CFGetTypeID(object) == AXUIElementGetTypeID() {
             let window = object as! AXUIElement
             if let state = inspect(window, chrome: chrome) {
-                active[source] = state == "idle" ? nil : state
+                active[source] = state == "idle" ? nil : (state, ProcessInfo.processInfo.systemUptime)
             }
-        } else { active.removeValue(forKey: source) }
+        }  // A missing or timed-out AX response is an unknown observation.
         flush()
     }
 
     private func flush() {
-        guard !sending else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        active = active.filter { now - $0.value.observedAt < 20 }
+        guard !sending else { return }
         let keys = Set(active.keys).union(sent.keys).sorted()
         guard let key = keys.first(where: { key in
-            let state = active[key] ?? "idle"
+            let state = active[key]?.state ?? "idle"
             guard let last = sent[key] else { return state != "idle" }
             return last.state != state || (state != "idle" && now - last.at >= 30)
         }) else { return }
-        let state = active[key] ?? "idle"
+        let state = active[key]?.state ?? "idle"
+        // A busy POST can reach the hub even when its reply is lost. Keep idle owed until acknowledged.
+        if sent[key] == nil { sent[key] = ("", now) }
         sending = true
         Task { [self] in
             let payload = ["source": key, "state": state, "detail": "AX presence"]
@@ -99,18 +102,21 @@ final class AIPresenceProbe: @unchecked Sendable {
     private func inspect(_ window: AXUIElement, chrome: Bool) -> String? {
         let maxNodes = 300
         let end = ProcessInfo.processInfo.systemUptime + 0.65
-        let windowBounds = box(window)
+        guard let windowBounds = box(window) else { return nil }
         let names = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute,
                      "AXDOMIdentifier", kAXURLAttribute, "AXHidden", kAXHelpAttribute]
         var nodes: [(AXUIElement, Bool)] = [(window, false)]
         var index = 0
         var thinking = false
+        var incomplete = false
         while index < nodes.count, index < maxNodes {
-            guard ProcessInfo.processInfo.systemUptime < end else { return thinking ? "thinking" : nil }
+            guard ProcessInfo.processInfo.systemUptime < end else { return nil }
             let (item, inherited) = nodes[index]
             index += 1
             var values: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(item, names as CFArray, [], &values) == .success,
+            let status = AXUIElementCopyMultipleAttributeValues(item, names as CFArray, [], &values)
+            if status == .cannotComplete { incomplete = true }
+            guard status == .success,
                   let fields = values as? [Any], fields.count == names.count else { continue }
             if fields[6] as? Bool == true { continue }
             func string(_ n: Int) -> String { (fields[n] as? String ?? "").lowercased() }
@@ -140,20 +146,23 @@ final class AIPresenceProbe: @unchecked Sendable {
                 }
                 let busy = chrome && (role == "axprogressindicator" || role == "axstatictext" || role == "axstatusbar") &&
                     labels.contains { ["thinking","thinking…","thinking...","思考中","思考中…","正在思考"].contains($0) }
-                if stop || busy, let frame = box(item), !frame.isEmpty, windowBounds?.intersects(frame) == true {
-                    if stop { return "running" }
+                if stop || busy, let frame = box(item), !frame.isEmpty, windowBounds.intersects(frame) {
+                    if stop { return ProcessInfo.processInfo.systemUptime < end ? "running" : nil }
                     thinking = true
                 }
             }
             if ["axstatictext","axbutton","axtextfield","axtextarea","aximage"].contains(role) { continue }
             let remaining = maxNodes - nodes.count
-            guard remaining > 0 else { continue }
+            guard remaining > 0 else { incomplete = true; continue }
             var children: CFArray?
             if AXUIElementCopyAttributeValues(item, kAXVisibleChildrenAttribute as CFString, 0, remaining, &children) != .success {
-                _ = AXUIElementCopyAttributeValues(item, kAXChildrenAttribute as CFString, 0, remaining, &children)
+                if AXUIElementCopyAttributeValues(item, kAXChildrenAttribute as CFString, 0, remaining, &children) == .cannotComplete {
+                    incomplete = true
+                }
             }
             for child in children as? [AXUIElement] ?? [] { nodes.append((child, inGlic)) }
         }
-        return thinking ? "thinking" : "idle"
+        guard ProcessInfo.processInfo.systemUptime < end else { return nil }
+        return thinking ? "thinking" : (incomplete ? nil : "idle")
     }
 }

@@ -93,7 +93,7 @@ struct ControlCenterView: View {
                 ScrollView(.vertical) {
                     Group {
                         switch tab {
-                        case .overview: OverviewView(launchColorMode: launchColorMode)
+                        case .overview: OverviewView()
                         case .lighting: LightingView(lightingState: lightingState, lightingKind: lightingKind,
                                                     colorMode: launchColorMode)
                         case .sources: SourcesView()
@@ -118,12 +118,11 @@ private let modes = [
     ("desktop_only", "仅联动桌面", "Desktop only", "只跟随已启用的桌面 AI。", "Follow enabled desktop AI sources.", "macwindow"),
     ("web_only", "仅联动网页", "Web only", "只跟随已启用的网页 AI。", "Follow enabled web AI sources.", "globe"),
     ("all_recent", "全联动最近优先", "Most recent", "跟随最近更新的来源。", "Follow the most recent source update.", "clock"),
-    ("paused", "暂挂恢复原图", "Paused", "暂停联动，显示空闲灯效。", "Pause linkage and show the idle style.", "pause.circle")
+    ("paused", "暂挂恢复原图", "Paused", "暂停联动并退出 0x3C，归还键盘（Fn+右Shift 可查电量）。", "Pause linkage & release 0x3C so Fn+Right Shift battery check works.", "pause.circle")
 ]
 
 private struct OverviewView: View {
     @EnvironmentObject private var hub: HubStore
-    let launchColorMode: String?
     private func metric(_ name: String, _ value: String, _ icon: String, _ online: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 5) {
@@ -139,9 +138,20 @@ private struct OverviewView: View {
     }
 
     private var resolvedStyle: StateLedStyle? {
-        guard let state = hub.health?.resolved, var style = hub.appliedLED.states[state] else { return nil }
-        if let launchColorMode { style.colorMode = launchColorMode }
-        return style
+        guard let health = hub.health else { return nil }
+        if health.output == "onboard" { return .defaultStyle(for: "idle") }  // Firmware mode 0x06.
+        if health.output == "preview" { return nil }
+        return hub.appliedLED.states[health.resolved]
+    }
+    private var outputLabel: String {
+        switch hub.health?.output {
+        case "onboard": return hub.L("板载原图", "Onboard artwork")
+        case "preview": return hub.L("试灯中", "Previewing")
+        case "": return hub.L("输出待确认", "Output unconfirmed")
+        default:
+            let choice = stateChoices.first { $0.id == hub.health?.resolved }
+            return choice.map { hub.L($0.zh, $0.en) } ?? hub.L("等待总线", "Waiting for hub")
+        }
     }
 
     private func badge(_ text: String, icon: String, color: Color) -> some View {
@@ -160,14 +170,13 @@ private struct OverviewView: View {
             }
             VStack(alignment: .leading, spacing: 10) {
                 Text(hub.L("实时灯阵", "Live matrix")).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                let choice = stateChoices.first { $0.id == hub.health?.resolved }
-                Text(choice.map { hub.L($0.zh, $0.en) } ?? hub.L("等待总线", "Waiting for hub"))
+                Text(outputLabel)
                     .font(.system(size: 34, weight: .semibold, design: .rounded))
                 HStack {
                     let winner = hub.health?.winner ?? ""
                     badge(winner.isEmpty ? hub.L("暂无活动来源", "No active source") : winner,
                           icon: "antenna.radiowaves.left.and.right", color: accent)
-                    if let mode = colorModeChoices.first(where: { $0.id == style?.colorMode }) {
+                    if hub.health?.output != "onboard", let mode = colorModeChoices.first(where: { $0.id == style?.colorMode }) {
                         badge(hub.L(mode.zh, mode.en), icon: "paintpalette", color: .white)
                     }
                     if let style, style.kind != "preset", style.motionStyle != "normal",
@@ -175,14 +184,22 @@ private struct OverviewView: View {
                         badge(hub.L(motion.zh, motion.en), icon: "waveform", color: accent)
                     }
                 }
-                if style?.kind == "preset" {
+                if hub.health?.output == "onboard" {
+                    Text(hub.L("固件控制 · 可按 Fn+右Shift 查电量", "Firmware control · Fn+Right Shift shows battery"))
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if style?.kind == "preset" {
                     Text(hub.L("板载预设示意 · 实际图案由固件生成", "Preset illustration · artwork runs in firmware"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 HStack(spacing: 6) {
-                    ForEach([("idle","还原原图","Restore"),("thinking","思考","Think"),("running","运行","Run"),
+                    Button { hub.releaseToFirmware() } label: {
+                        Label(hub.L("归还原图/查电量", "Release / Battery"), systemImage: "battery.100.bolt")
+                    }.buttonStyle(.borderedProminent).controlSize(.small)
+                    ForEach([("thinking","思考","Think"),("running","运行","Run"),
                              ("confirm","确认","Confirm"),("error","报错","Error"),("success","完成","Success")], id: \.0) { item in
-                        Button(hub.L(item.1,item.2)) { hub.forceState(item.0) }
+                        Button(hub.L(item.1,item.2)) { hub.forceState(item.0) }.controlSize(.small)
+                            .disabled(["web_only", "paused"].contains(hub.hubConfig.linkageMode))
+                            .help(hub.L("「仅联动网页 / 暂挂」模式下手动状态不会生效", "Manual states are ignored in Web-only / Paused mode"))
                     }
                 }.disabled(hub.health == nil).padding(.top, 4)
             }

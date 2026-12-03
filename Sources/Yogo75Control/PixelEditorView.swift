@@ -111,11 +111,15 @@ struct PixelEditorView: View {
                     .disabled(playing || frames.count >= 4).help(hub.L("复制当前帧","Duplicate frame"))
                 Button {
                     let index = selected
+                    guard frames.count > 1, frames.indices.contains(index) else { selected = 0; return }
                     selected = max(0, index-1)
                     frames.remove(at: index)
                 } label: { Image(systemName: "trash") }
                 .disabled(playing || frames.count <= 1).help(hub.L("删除当前帧","Delete frame"))
             }
+        }
+        .onChange(of: frames.count) { count in
+            if selected >= count { selected = max(0, count - 1) }
         }
         .task(id: playing) {
             guard playing else { return }

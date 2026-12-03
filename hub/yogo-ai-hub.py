@@ -7,6 +7,7 @@ import glob
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -20,7 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/YogoAIBridge")
 CONFIG_DIR = HERE if os.path.isfile(os.path.join(HERE, "led-config.json")) else SUPPORT_DIR
 HUB_CONFIG_PATH = os.environ.get("HUB_CONFIG_PATH", os.path.join(CONFIG_DIR, "hub-config.json"))
-LED_CONFIG_PATH = os.environ.get("LED_CONFIG_PATH", os.path.join(CONFIG_DIR, "led-config.json"))
+LED_CONFIG_PATH = os.path.abspath(os.path.expanduser(os.environ.get("LED_CONFIG_PATH", os.path.join(CONFIG_DIR, "led-config.json"))))
+LED_ENV = dict(os.environ, YOGO_LED_CONFIG=LED_CONFIG_PATH, YOGO_HUB_MANAGED="1")
 RULES_PATH = os.environ.get("RULES_PATH", os.path.join(CONFIG_DIR, "rules.json"))
 PREVIEW_PATH = "/tmp/yogo-preview-style.json"
 
@@ -91,8 +93,6 @@ def resolve_led_bin() -> str:
 
 
 LED_BIN = resolve_led_bin()
-# The detached renderer must read the same configuration that the hub saves.
-LED_ENV = dict(os.environ, YOGO_LED_CONFIG=LED_CONFIG_PATH)
 
 
 def log_hub(msg: str) -> None:
@@ -156,6 +156,85 @@ def write_json_file(path: str, data: dict) -> None:
             pass
 
 
+def int_range(low, high):
+    return lambda v: type(v) is int and low <= v <= high
+
+
+def number_range(low, high):
+    return lambda v: type(v) in (int, float) and low <= v <= high
+
+
+def hex_color(value):
+    return isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value) is not None
+
+
+LED_FIELDS = {
+    "fps": int_range(1, 20), "successIdleSec": int_range(0, 86400),
+    "alertIdleSec": int_range(1, 86400), "runningMaxSec": int_range(1, 86400),
+}
+STYLE_FIELDS = {
+    "kind": lambda v: v in ("effect", "static", "random", "preset", "custom"),
+    "colorMode": lambda v: v in ("signature", "rainbow", "neon", "custom"),
+    "primaryHex": hex_color, "secondaryHex": hex_color, "brightness": int_range(0, 100),
+    "periodSec": number_range(0.5, 12), "speedScale": number_range(0.15, 3.5),
+    "rotation": lambda v: type(v) is int, "presetMode": int_range(0, 255),
+    "speed": int_range(1, 5), "randomSwitchSec": int_range(0, 60),
+    "customFrames": lambda v: isinstance(v, list) and 1 <= len(v) <= 4 and all(
+        isinstance(f, list) and len(f) <= 36 and all(hex_color(px) for px in f) for f in v),
+    **dict.fromkeys(("effect", "staticPattern", "randomPool", "motionStyle", "direction"),
+                    lambda v: isinstance(v, str)),
+}
+
+
+def validate_led_config(cfg: dict, *, legacy=False) -> dict:
+    # Old files can contain mistyped fields. Omit those only when reading an existing file.
+    def fields(values, rules, prefix=""):
+        result = {}
+        for key, check in rules.items():
+            if key in values:
+                if check(values[key]):
+                    result[key] = values[key]
+                elif not legacy:
+                    raise ValueError(f"invalid {prefix}{key}")
+        return result
+
+    if not isinstance(cfg, dict):
+        raise ValueError("LED config must be a JSON object")
+    clean = fields(cfg, LED_FIELDS)
+    if "states" in cfg:
+        if not isinstance(cfg["states"], dict):
+            if legacy:
+                return clean
+            raise ValueError("states must be a JSON object")
+        clean["states"] = {}
+        for state, style in cfg["states"].items():
+            if state not in VALID_STATES | {"off"} or not isinstance(style, dict):
+                if legacy:
+                    continue
+                raise ValueError(f"invalid states.{state}")
+            clean["states"][state] = fields(style, STYLE_FIELDS, f"states.{state}.")
+    return clean
+
+
+def led_keys(config: dict) -> dict:
+    return {**{k: v for k, v in config.items() if k != "states"},
+            **{f"states.{k}": v for k, v in config.get("states", {}).items()}}
+
+
+def source_ttls(config: dict) -> dict:
+    result = STATE_TTL_SEC.copy()
+    for key, states in (("runningMaxSec", ("running", "thinking")),
+                        ("alertIdleSec", ("confirm", "error")), ("successIdleSec", ("success",))):
+        if LED_FIELDS[key](config.get(key)):
+            result.update(dict.fromkeys(states, config[key]))
+    return result
+
+
+class LEDRevisionConflict(Exception):
+    def __init__(self, current: dict):
+        self.current = current
+
+
 def merge_hub_config(base: dict, patch: dict) -> dict:
     config = {**base, **patch}
     if config["uiLanguage"] not in ("zh", "en"):
@@ -217,7 +296,19 @@ class StateHub:
         self._sources: dict = {}
         self._last_emitted: str = ""
         self._last_emit_ts: float = 0.0
+        self._output = ""
+        self._output_dirty = False
+        self._led_revision = 1
+        self._key_revisions: dict[str, int] = {}
+        try:
+            initial_led = read_json_file(LED_CONFIG_PATH)
+        except (OSError, ValueError):
+            initial_led = {}
+        self._refresh_led_settings(validate_led_config(initial_led, legacy=True))
         self._preview_timer: threading.Timer | None = None
+        self._preview_target = ""
+        # Set by /release; keeps the firmware in control until a real AI event arrives.
+        self._released = False
         self._focus_request = (False, "", "", None)
         self._focus_request_ts = 0.0
         self._web_focus: dict = write_web_focus(False, "", "", None)
@@ -227,12 +318,17 @@ class StateHub:
         self._actions: list = []
         self._next_action_id: int = 1
 
+    def _refresh_led_settings(self, config: dict) -> None:
+        self._state_ttl = source_ttls(config)
+        # Managed presets have no frame or idle daemon. Its absence is expected on a heartbeat.
+        self._preset_states = {s for s, style in config.get("states", {}).items() if style.get("kind") == "preset"}
+
     def _prune_expired_locked(self, now: float) -> None:
         expired = []
         for src, info in self._sources.items():
             st = info.get("state", "idle")
-            ttl = STATE_TTL_SEC.get(st, 0.0)
-            if (now - info["ts"]) >= ttl:
+            ttl = self._state_ttl[st]
+            if ttl and (now - info["ts"]) >= ttl:
                 expired.append(src)
         for src in expired:
             del self._sources[src]
@@ -269,22 +365,34 @@ class StateHub:
         winner, info = max(candidates, key=rank)
         return info["state"], winner
 
+    def _output_target_locked(self, resolved: str) -> str:
+        if self._config["linkageMode"] == "paused" or (self._released and resolved == "idle"):
+            return "onboard"
+        return resolved
+
     def _emit_led_if_needed(self, target_state: str, reason: str, force: bool = False) -> dict:
         # Caller holds _led_lock from arbitration through command completion.
         now = time.monotonic()
-        if not force and target_state == self._last_emitted:
-            if (self._preview_timer or target_state not in BUSY_STATES
+        if not force and self._preview_timer and target_state == self._preview_target:
+            return {"emitted": False, "state": target_state}
+        if not force and not self._output_dirty and target_state == self._last_emitted:
+            if (target_state not in BUSY_STATES or target_state in self._preset_states
                     or (is_led_daemon_alive() and now - self._last_emit_ts < 90)):
                 return {"emitted": False, "state": target_state}
         if self._preview_timer:
             self._cancel_preview_locked()
+        with self._lock:
+            self._output = ""
+            self._output_dirty = True
         try:
-            res = subprocess.run([LED_BIN, target_state], env=LED_ENV, capture_output=True, text=True, timeout=3)
+            res = subprocess.run([LED_BIN, target_state], env=LED_ENV, capture_output=True, text=True, timeout=8)
             out_msg = (res.stdout or res.stderr or "").strip().replace("\n", " | ")
             if res.returncode == 0:
                 with self._lock:
                     self._last_emitted = target_state
                     self._last_emit_ts = now
+                    self._output = target_state
+                    self._output_dirty = False
             log_hub(f"emit state={target_state} rc={res.returncode} reason={reason} out={out_msg}")
             return {"emitted": True, "rc": res.returncode, "out": out_msg, "state": target_state}
         except (OSError, subprocess.SubprocessError) as exc:
@@ -307,9 +415,12 @@ class StateHub:
                     self._sources.pop(src, None)
                 elif enabled:
                     self._sources[src] = {"state": st, "detail": detail, "ts": now}
+                    self._released = False
                 resolved, winner = self._resolve_locked(now)
+                emit_target = self._output_target_locked(resolved)
                 snapshot_sources = dict(self._sources)
-            emit_info = self._emit_led_if_needed(resolved, reason=f"{src}:{st}({detail})", force=clear_all)
+            emit_info = self._emit_led_if_needed(emit_target, reason=f"{src}:{st}({detail})",
+                                                 force=clear_all or (src == "manual" and self._preview_timer is not None))
         return {
             "ok": True,
             "source": src,
@@ -340,6 +451,7 @@ class StateHub:
     def update_hub_config(self, patch: dict) -> dict:
         with self._led_lock:
             with self._lock:
+                prev_mode = self._config.get("linkageMode")
                 config = merge_hub_config(self._config, patch)
                 write_json_file(HUB_CONFIG_PATH, config)
                 self._config = config
@@ -347,26 +459,88 @@ class StateHub:
                                  if config["linkageMode"] != "paused" and self._source_enabled(s)}
                 self._apply_focus_locked()
                 resolved, _ = self._resolve_locked(time.time())
-            self._emit_led_if_needed(resolved, "hub-config",
-                                     force=config["linkageMode"] == "paused" and self._preview_timer is not None)
+            if config["linkageMode"] == "paused":
+                self._emit_led_if_needed("onboard", "hub-config:paused",
+                                         force=prev_mode != "paused" or self._preview_timer is not None)
+            else:
+                with self._lock:
+                    target = self._output_target_locked(resolved)
+                self._emit_led_if_needed(target, "hub-config", force=prev_mode == "paused")
             return config
 
-    def save_led_config(self, config: dict) -> dict:
+    def startup_sync(self) -> None:
         with self._led_lock:
-            write_json_file(LED_CONFIG_PATH, config)
             with self._lock:
+                paused = self._config["linkageMode"] == "paused"
+            if paused:
+                self._emit_led_if_needed("onboard", "startup:paused", force=True)
+
+    def release_to_onboard(self) -> dict:
+        with self._led_lock:
+            with self._lock:
+                self._sources.clear()
+                self._released = True
+            emit_info = self._emit_led_if_needed("onboard", "manual:release", force=True)
+        return {"ok": True, "resolved": "idle", "winner": "", "led": emit_info}
+
+    def led_config(self) -> dict:
+        with self._lock:
+            return {**read_json_file(LED_CONFIG_PATH), "_revision": self._led_revision}
+
+    def save_led_config(self, data: dict) -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("LED config must be a JSON object")
+        with self._led_lock:
+            with self._lock:
+                try:
+                    old = validate_led_config(read_json_file(LED_CONFIG_PATH), legacy=True)
+                except FileNotFoundError:
+                    old = {}
+                except ValueError:
+                    if "patch" in data:
+                        raise
+                    old = {}  # A full replacement can repair an unreadable JSON document.
+                if "patch" in data:
+                    patch = validate_led_config(data["patch"])
+                    base = data.get("baseRevision")
+                    if type(base) is not int or base < 1:
+                        raise ValueError("baseRevision must be a positive integer")
+                    conflicts = [k for k in led_keys(patch)
+                                 if base > self._led_revision or self._key_revisions.get(k, 1) > base]
+                    if conflicts or base > self._led_revision:
+                        raise LEDRevisionConflict({**old, "_revision": self._led_revision, "_conflicts": conflicts})
+                    config = {**old, **patch}
+                    if "states" in patch:
+                        config["states"] = {**old.get("states", {}), **patch["states"]}
+                else:
+                    config = validate_led_config(data)
+                write_json_file(LED_CONFIG_PATH, config)
+                self._led_revision += 1
+                revision = self._led_revision
+                before, after = led_keys(old), led_keys(config)
+                for key in before.keys() | after.keys():
+                    if before.get(key) != after.get(key):
+                        self._key_revisions[key] = revision
+                self._refresh_led_settings(config)
+                self._released = False
+                paused = self._config.get("linkageMode") == "paused"
                 state, _ = self._resolve_locked(time.time())
-            self._emit_led_if_needed(state, "led-config", force=True)
-        return config
+            led_rc = 0
+            if not paused:
+                led_rc = self._emit_led_if_needed(state, "led-config", force=True).get("rc", 0)
+        return {**config, "_revision": revision, "_ledRc": led_rc}
 
     def _cancel_preview_locked(self) -> None:
         if self._preview_timer:
             self._preview_timer.cancel()
             self._preview_timer = None
+        self._preview_target = ""
         try:
             os.unlink(PREVIEW_PATH)
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            log_hub(f"preview file cleanup err={exc}")
 
     def _finish_preview(self) -> None:
         with self._led_lock:
@@ -374,33 +548,50 @@ class StateHub:
             if self._preview_timer is not threading.current_thread():
                 return
             self._cancel_preview_locked()
-            with self._lock:
-                state, _ = self._resolve_locked(time.time())
-            self._emit_led_if_needed(state, "preview ended", force=True)
+            self._restore_output("preview ended")
+
+    def _restore_output(self, reason: str) -> None:
+        # Caller holds _led_lock. Resolve again because sources may have expired during preview.
+        with self._lock:
+            state, _ = self._resolve_locked(time.time())
+            target = self._output_target_locked(state)
+        self._emit_led_if_needed(target, reason, force=True)
 
     def preview(self, data: dict) -> dict:
         duration = data.get("durationSec", 6)
-        if type(duration) not in (float, int) or not math.isfinite(duration):
+        if type(duration) not in (float, int) or (type(duration) is float and not math.isfinite(duration)):
             raise ValueError("durationSec must be a finite number")
         duration = max(1, min(15, duration))  # The LED driver accepts 1–15 seconds.
-        style = data.get("style", {k: v for k, v in data.items() if k != "durationSec"})
+        candidate = data.get("candidateId")
+        if candidate is not None and (not isinstance(candidate, str) or not re.fullmatch(r"[A-Za-z0-9_]+", candidate)):
+            raise ValueError("invalid candidateId")
+        style = data.get("style", {k: v for k, v in data.items() if k not in ("durationSec", "candidateId")})
         if not isinstance(style, dict):
             raise ValueError("style must be a JSON object")
         with self._led_lock:
             if self._preview_timer:
                 self._cancel_preview_locked()
-            write_json_file(PREVIEW_PATH, style)
+            with self._lock:
+                self._output_dirty = True
+                self._output = ""
+                state, _ = self._resolve_locked(time.time())
+                self._preview_target = self._output_target_locked(state)
             try:
-                result = subprocess.run([LED_BIN, "--preview-json", PREVIEW_PATH, f"{duration:g}"], env=LED_ENV,
-                                        capture_output=True, text=True, timeout=duration + 3, check=True)
-            except (OSError, subprocess.SubprocessError):
+                write_json_file(PREVIEW_PATH, style)
+                args = [LED_BIN, "--preview-json", PREVIEW_PATH, f"{duration:g}"]
+                if candidate:
+                    args.append(candidate)
+                result = subprocess.run(args, env=LED_ENV,
+                                        capture_output=True, text=True, timeout=max(8, duration + 3), check=True)
+                with self._lock:
+                    self._output = "preview"
+                self._preview_timer = threading.Timer(duration, self._finish_preview)
+                self._preview_timer.daemon = True
+                self._preview_timer.start()
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 self._cancel_preview_locked()
+                self._restore_output("preview launch failed")
                 raise
-            # The launcher exits before its detached --preview-daemon reads the path.
-            time.sleep(0.2)
-            self._preview_timer = threading.Timer(duration, self._finish_preview)
-            self._preview_timer.daemon = True
-            self._preview_timer.start()
             return {"ok": True, "durationSec": duration, "out": result.stdout.strip()}
 
     def enqueue_action(self, action: str) -> dict:
@@ -442,7 +633,7 @@ class StateHub:
 
     def _refresh_hardware(self) -> None:
         try:
-            res = subprocess.run([LED_BIN, "--status"], capture_output=True, text=True, timeout=2, check=True)
+            res = subprocess.run([LED_BIN, "--status"], env=LED_ENV, capture_output=True, text=True, timeout=2, check=True)
             hardware = json.loads(res.stdout)
             if not isinstance(hardware, dict):
                 raise ValueError("invalid --status response")
@@ -464,6 +655,8 @@ class StateHub:
                 "resolved": resolved,
                 "winner": winner,
                 "lastEmitted": self._last_emitted,
+                "output": self._output,
+                "ledRevision": self._led_revision,
                 "daemonAlive": is_led_daemon_alive(),
                 "hardware": self._hardware,
                 "hubConfig": self._config,
@@ -475,8 +668,13 @@ class StateHub:
         with self._led_lock:
             with self._lock:
                 resolved, winner = self._resolve_locked(time.time())
-            if self._last_emitted and resolved != self._last_emitted:
-                self._emit_led_if_needed(resolved, reason=f"ttl_resolve({winner or 'none'})")
+                emit_target = self._output_target_locked(resolved)
+            if self._preview_timer:
+                if emit_target == self._preview_target:
+                    return
+            elif not self._output_dirty and self._last_emitted in ("", emit_target):
+                return
+            self._emit_led_if_needed(emit_target, reason=f"ttl_resolve({winner or 'none'})")
 
 
 def parse_codex_record(obj: dict) -> tuple[str, str] | None:
@@ -553,13 +751,16 @@ class CodexWatcher(threading.Thread):
                 continue
 
             try:
-                with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
+                with open(fp, "rb") as fh:
                     fh.seek(prev_off)
-                    chunk = fh.read()
-                    new_off = fh.tell()
-                self._offsets[fp] = new_off
+                    raw = fh.read()
             except OSError:
                 continue
+            last_nl = raw.rfind(b"\n")
+            if last_nl < 0:
+                continue  # Half-written line; retry next poll.
+            self._offsets[fp] = prev_off + last_nl + 1
+            chunk = raw[:last_nl + 1].decode("utf-8", errors="ignore")
 
             latest_signal = None
             for line in chunk.splitlines():
@@ -638,9 +839,8 @@ def make_handler(hub: StateHub):
                 self._send_json(200, hub.hub_config())
                 return
             if parsed.path in ("/led-config", "/rules"):
-                path = LED_CONFIG_PATH if parsed.path == "/led-config" else RULES_PATH
                 try:
-                    config = read_json_file(path)
+                    config = hub.led_config() if parsed.path == "/led-config" else read_json_file(RULES_PATH)
                 except (OSError, ValueError) as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                     return
@@ -663,9 +863,11 @@ def make_handler(hub: StateHub):
         def do_POST(self):
             try:
                 self._post(urllib.parse.urlparse(self.path).path, self._read_json())
+            except LEDRevisionConflict as exc:
+                self._send_json(409, exc.current)
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
-            except (OSError, subprocess.SubprocessError) as exc:
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
 
         def _post(self, path: str, data: dict) -> None:
@@ -681,6 +883,9 @@ def make_handler(hub: StateHub):
                 return
             if path == "/preview":
                 self._send_json(200, hub.preview(data))
+                return
+            if path == "/release":
+                self._send_json(200, hub.release_to_onboard())
                 return
             if path == "/force-state":
                 state = str(data.get("state") or "").strip().lower()
@@ -732,6 +937,7 @@ class HubHTTPServer(ThreadingHTTPServer):
 
 def main() -> None:
     hub = StateHub()
+    hub.startup_sync()
     watcher = CodexWatcher(hub)
     watcher.start()
     server = HubHTTPServer((HOST, PORT), make_handler(hub))
