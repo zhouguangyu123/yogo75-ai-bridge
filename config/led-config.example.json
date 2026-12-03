@@ -2,5 +2,42 @@
   "successIdleSec": 180,
   "alertIdleSec": 600,
   "runningMaxSec": 1800,
-  "fps": 8
+  "fps": 8,
+  "states": {
+    "thinking": {
+      "kind": "effect",
+      "effect": "thinking_wave",
+      "colorMode": "signature",
+      "periodSec": 2.0
+    },
+    "running": {
+      "kind": "effect",
+      "effect": "ai_gemini_star",
+      "colorMode": "signature",
+      "periodSec": 2.0
+    },
+    "confirm": {
+      "kind": "effect",
+      "effect": "question_pulse",
+      "colorMode": "signature",
+      "periodSec": 2.0
+    },
+    "error": {
+      "kind": "effect",
+      "effect": "cross_flash",
+      "colorMode": "signature",
+      "periodSec": 2.0
+    },
+    "success": {
+      "kind": "effect",
+      "effect": "check_pulse",
+      "colorMode": "signature",
+      "periodSec": 2.0
+    },
+    "idle": {
+      "kind": "preset",
+      "presetMode": 6,
+      "periodSec": 2.0
+    }
+  }
 }

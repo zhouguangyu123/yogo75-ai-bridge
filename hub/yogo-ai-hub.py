@@ -5,9 +5,10 @@ from __future__ import annotations
 import datetime
 import glob
 import json
+import math
 import os
 import subprocess
-import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -15,6 +16,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = os.environ.get("YOGO_HUB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("YOGO_HUB_PORT", "17575"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/YogoAIBridge")
+CONFIG_DIR = HERE if os.path.isfile(os.path.join(HERE, "led-config.json")) else SUPPORT_DIR
+HUB_CONFIG_PATH = os.environ.get("HUB_CONFIG_PATH", os.path.join(CONFIG_DIR, "hub-config.json"))
+LED_CONFIG_PATH = os.environ.get("LED_CONFIG_PATH", os.path.join(CONFIG_DIR, "led-config.json"))
+RULES_PATH = os.environ.get("RULES_PATH", os.path.join(CONFIG_DIR, "rules.json"))
+PREVIEW_PATH = "/tmp/yogo-preview-style.json"
 
 LOGS_DIR = os.path.expanduser("~/Library/Logs")
 HUB_LOG = os.path.join(LOGS_DIR, "YogoAIHub.log")
@@ -22,22 +30,22 @@ PID_FILE = os.path.join(LOGS_DIR, "YogoLED.pid")
 WEB_FOCUS_FILE = os.environ.get("YOGO_WEB_FOCUS_FILE", "/tmp/yogo-web-active.json")
 
 CODEX_SESSIONS_ROOT = os.path.expanduser("~/.codex/sessions")
-VALID_STATES = {"running", "confirm", "error", "success", "idle"}
-
-STATE_PRIORITY = {
-    "error": 4,
-    "running": 3,
-    "confirm": 2,
-    "success": 1,
-    "idle": 0,
-}
-
-STATE_TTL_SEC = {
-    "running": 300.0,
-    "confirm": 300.0,
-    "error": 60.0,
-    "success": 180.0,
-    "idle": 0.0,
+STATE_PRIORITY = {"error": 5, "running": 4, "thinking": 3, "confirm": 2, "success": 1, "idle": 0}
+STATE_TTL_SEC = {"running": 300, "thinking": 300, "confirm": 300, "error": 60, "success": 180, "idle": 0}
+VALID_STATES = set(STATE_PRIORITY)
+BUSY_STATES = {"error", "running", "thinking", "confirm"}
+LINKAGE_MODES = ("smart", "desktop_only", "web_only", "all_recent", "paused")
+DEFAULT_HUB_CONFIG = {
+    "uiLanguage": "zh",
+    "linkageMode": "smart",
+    "webSideKeysEnabled": True,
+    "axProbeEnabled": True,
+    "enabledDesktopSources": dict.fromkeys(("antigravity", "codex", "claude-code", "desktop-ai"), True),
+    "enabledWebSites": dict.fromkeys((
+        "gemini", "glic", "chatgpt", "claude", "deepseek", "kimi", "doubao",
+        "perplexity", "grok", "aistudio", "qianwen", "yuanbao",
+    ), True),
+    "customWebDomains": [],
 }
 
 CONFIRM_PHRASES = (
@@ -83,6 +91,8 @@ def resolve_led_bin() -> str:
 
 
 LED_BIN = resolve_led_bin()
+# The detached renderer must read the same configuration that the hub saves.
+LED_ENV = dict(os.environ, YOGO_LED_CONFIG=LED_CONFIG_PATH)
 
 
 def log_hub(msg: str) -> None:
@@ -121,6 +131,71 @@ def text_needs_confirmation(text: str) -> bool:
     return any(p in prose_tail for p in CONFIRM_PHRASES)
 
 
+def read_json_file(path: str) -> dict:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError(f"{os.path.basename(path)} must contain a JSON object")
+    return data
+
+
+def write_json_file(path: str, data: dict) -> None:
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{os.path.basename(path)}-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2, allow_nan=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def merge_hub_config(base: dict, patch: dict) -> dict:
+    config = {**base, **patch}
+    if config["uiLanguage"] not in ("zh", "en"):
+        raise ValueError("uiLanguage must be zh or en")
+    if config["linkageMode"] not in LINKAGE_MODES:
+        raise ValueError(f"linkageMode must be one of {', '.join(LINKAGE_MODES)}")
+    for key in ("webSideKeysEnabled", "axProbeEnabled"):
+        if not isinstance(config[key], bool):
+            raise ValueError(f"{key} must be a boolean")
+    for key in ("enabledDesktopSources", "enabledWebSites"):
+        flags = config[key]
+        if not isinstance(flags, dict) or not all(isinstance(v, bool) for v in flags.values()):
+            raise ValueError(f"{key} must map source names to booleans")
+        config[key] = {**base[key], **flags}
+    domains = config["customWebDomains"]
+    if not isinstance(domains, list) or not all(isinstance(d, str) and d.strip() for d in domains):
+        raise ValueError("customWebDomains must be a list of non-empty domain names")
+    return config
+
+
+def load_hub_config() -> dict:
+    try:
+        return merge_hub_config(DEFAULT_HUB_CONFIG, read_json_file(HUB_CONFIG_PATH))
+    except FileNotFoundError:
+        write_json_file(HUB_CONFIG_PATH, DEFAULT_HUB_CONFIG)
+    except (OSError, ValueError) as exc:
+        log_hub(f"load hub-config err={exc}")
+    return merge_hub_config(DEFAULT_HUB_CONFIG, {})
+
+
+def site_enabled(config: dict, site: str) -> bool:
+    if site == "custom":
+        return bool(config["customWebDomains"])
+    return config["enabledWebSites"].get(site, False)
+
+
+def web_keys_enabled(config: dict) -> bool:
+    return config["webSideKeysEnabled"] and config["linkageMode"] not in ("desktop_only", "paused")
+
+
 def write_web_focus(active: bool, site: str, browser: str, tab_id=None) -> dict:
     payload = {
         "active": bool(active),
@@ -129,24 +204,24 @@ def write_web_focus(active: bool, site: str, browser: str, tab_id=None) -> dict:
         "tabId": tab_id,
         "ts": time.time(),
     }
-    tmp_path = f"{WEB_FOCUS_FILE}.tmp.{os.getpid()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False)
-        os.replace(tmp_path, WEB_FOCUS_FILE)
-    except OSError as exc:
-        log_hub(f"write_web_focus err={exc}")
+    write_json_file(WEB_FOCUS_FILE, payload)
     return payload
 
 
 class StateHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        # Serialize changes that drive the LED. Readers never wait for a LED command.
         self._led_lock = threading.Lock()
+        self._config = load_hub_config()
         self._sources: dict = {}
         self._last_emitted: str = ""
         self._last_emit_ts: float = 0.0
+        self._preview_timer: threading.Timer | None = None
+        self._focus_request = (False, "", "", None)
+        self._focus_request_ts = 0.0
         self._web_focus: dict = write_web_focus(False, "", "", None)
+        self._refresh_hardware()
 
         self._action_cond = threading.Condition()
         self._actions: list = []
@@ -157,75 +232,84 @@ class StateHub:
         for src, info in self._sources.items():
             st = info.get("state", "idle")
             ttl = STATE_TTL_SEC.get(st, 0.0)
-            if ttl <= 0.0 or (now - info.get("ts", 0.0)) > ttl:
+            if (now - info["ts"]) >= ttl:
                 expired.append(src)
         for src in expired:
             del self._sources[src]
 
+    def _source_enabled(self, source: str) -> bool:
+        if source.startswith("web-"):
+            return site_enabled(self._config, source[4:])
+        return source == "manual" or self._config["enabledDesktopSources"].get(source, False)
+
     def _resolve_locked(self, now: float) -> tuple[str, str]:
         self._prune_expired_locked(now)
-        if not self._sources:
+        mode = self._config["linkageMode"]
+        if mode == "paused":
             return "idle", ""
-        best_src = ""
-        best_state = "idle"
-        best_rank = (-1, 0.0)
+        candidates = []
+        desktop_busy = False
         for src, info in self._sources.items():
-            st = info.get("state", "idle")
-            rank = (STATE_PRIORITY.get(st, 0), info.get("ts", 0.0))
-            if rank > best_rank:
-                best_rank = rank
-                best_state = st
-                best_src = src
-        return best_state, best_src
+            web = src.startswith("web-")
+            if (web and mode == "desktop_only") or (not web and mode == "web_only"):
+                continue
+            if not web and info["state"] in BUSY_STATES:
+                desktop_busy = True
+            candidates.append((src, info))
+        if mode == "smart" and desktop_busy:
+            candidates = [item for item in candidates if not item[0].startswith("web-")]
+        if not candidates:
+            return "idle", ""
+
+        def rank(item):
+            info = item[1]
+            priority = STATE_PRIORITY[info["state"]]
+            return (info["ts"], priority) if mode == "all_recent" else (priority, info["ts"])
+
+        winner, info = max(candidates, key=rank)
+        return info["state"], winner
 
     def _emit_led_if_needed(self, target_state: str, reason: str, force: bool = False) -> dict:
-        with self._led_lock:
-            now = time.time()
-            need_emit = force or (target_state != self._last_emitted)
-            if not need_emit and target_state in {"running", "confirm", "error"}:
-                if not is_led_daemon_alive():
-                    need_emit = True
-                elif (now - self._last_emit_ts) >= 90.0:
-                    need_emit = True
-            if not need_emit:
+        # Caller holds _led_lock from arbitration through command completion.
+        now = time.monotonic()
+        if not force and target_state == self._last_emitted:
+            if (self._preview_timer or target_state not in BUSY_STATES
+                    or (is_led_daemon_alive() and now - self._last_emit_ts < 90)):
                 return {"emitted": False, "state": target_state}
+        if self._preview_timer:
+            self._cancel_preview_locked()
+        try:
+            res = subprocess.run([LED_BIN, target_state], env=LED_ENV, capture_output=True, text=True, timeout=3)
+            out_msg = (res.stdout or res.stderr or "").strip().replace("\n", " | ")
+            if res.returncode == 0:
+                with self._lock:
+                    self._last_emitted = target_state
+                    self._last_emit_ts = now
+            log_hub(f"emit state={target_state} rc={res.returncode} reason={reason} out={out_msg}")
+            return {"emitted": True, "rc": res.returncode, "out": out_msg, "state": target_state}
+        except (OSError, subprocess.SubprocessError) as exc:
+            log_hub(f"emit state={target_state} reason={reason} err={exc}")
+            return {"emitted": True, "rc": -1, "err": str(exc), "state": target_state}
 
-            try:
-                res = subprocess.run(
-                    [LED_BIN, target_state],
-                    capture_output=True,
-                    text=True,
-                    timeout=3.0,
-                )
-                out_msg = (res.stdout or res.stderr or "").strip().replace("\n", " | ")
-                self._last_emitted = target_state
-                self._last_emit_ts = now
-                log_hub(f"emit state={target_state} rc={res.returncode} reason={reason} out={out_msg}")
-                return {"emitted": True, "rc": res.returncode, "out": out_msg, "state": target_state}
-            except Exception as exc:
-                log_hub(f"emit state={target_state} reason={reason} err={exc}")
-                return {"emitted": True, "rc": -1, "err": str(exc), "state": target_state}
-
-    def report_state(self, source: str, state: str, detail: str = "") -> dict:
+    def report_state(self, source: str, state: str, detail: str = "", *, clear_all: bool = False) -> dict:
         src = (source or "unknown").strip().lower()
         st = (state or "idle").strip().lower()
         if st not in VALID_STATES:
             return {"ok": False, "error": f"invalid state: {st}"}
 
-        now = time.time()
-        with self._lock:
-            if st == "idle":
-                self._sources.pop(src, None)
-            else:
-                self._sources[src] = {
-                    "state": st,
-                    "detail": detail,
-                    "ts": now,
-                }
-            resolved, winner = self._resolve_locked(now)
-            snapshot_sources = dict(self._sources)
-
-        emit_info = self._emit_led_if_needed(resolved, reason=f"{src}:{st}({detail})")
+        with self._led_lock:
+            with self._lock:
+                now = time.time()
+                enabled = self._source_enabled(src) and self._config["linkageMode"] != "paused"
+                if clear_all:
+                    self._sources.clear()
+                elif st == "idle":
+                    self._sources.pop(src, None)
+                elif enabled:
+                    self._sources[src] = {"state": st, "detail": detail, "ts": now}
+                resolved, winner = self._resolve_locked(now)
+                snapshot_sources = dict(self._sources)
+            emit_info = self._emit_led_if_needed(resolved, reason=f"{src}:{st}({detail})", force=clear_all)
         return {
             "ok": True,
             "source": src,
@@ -236,16 +320,96 @@ class StateHub:
             "led": emit_info,
         }
 
+    def _apply_focus_locked(self) -> dict:
+        active, site, browser, tab_id = self._focus_request
+        allowed = web_keys_enabled(self._config) and site_enabled(self._config, site)
+        fresh = time.time() - self._focus_request_ts < 30
+        self._web_focus = write_web_focus(active and allowed and fresh, site, browser, tab_id)
+        return self._web_focus
+
     def set_focus(self, active: bool, site: str, browser: str, tab_id=None) -> dict:
-        focus = write_web_focus(active, site, browser, tab_id)
         with self._lock:
-            self._web_focus = focus
-        return focus
+            self._focus_request = (active, site.strip().lower(), browser, tab_id)
+            self._focus_request_ts = time.time()
+            return self._apply_focus_locked()
+
+    def hub_config(self) -> dict:
+        with self._lock:
+            return self._config
+
+    def update_hub_config(self, patch: dict) -> dict:
+        with self._led_lock:
+            with self._lock:
+                config = merge_hub_config(self._config, patch)
+                write_json_file(HUB_CONFIG_PATH, config)
+                self._config = config
+                self._sources = {s: v for s, v in self._sources.items()
+                                 if config["linkageMode"] != "paused" and self._source_enabled(s)}
+                self._apply_focus_locked()
+                resolved, _ = self._resolve_locked(time.time())
+            self._emit_led_if_needed(resolved, "hub-config",
+                                     force=config["linkageMode"] == "paused" and self._preview_timer is not None)
+            return config
+
+    def save_led_config(self, config: dict) -> dict:
+        with self._led_lock:
+            write_json_file(LED_CONFIG_PATH, config)
+            with self._lock:
+                state, _ = self._resolve_locked(time.time())
+            self._emit_led_if_needed(state, "led-config", force=True)
+        return config
+
+    def _cancel_preview_locked(self) -> None:
+        if self._preview_timer:
+            self._preview_timer.cancel()
+            self._preview_timer = None
+        try:
+            os.unlink(PREVIEW_PATH)
+        except FileNotFoundError:
+            pass
+
+    def _finish_preview(self) -> None:
+        with self._led_lock:
+            # A cancelled timer may already be waiting on the lock behind a newer preview.
+            if self._preview_timer is not threading.current_thread():
+                return
+            self._cancel_preview_locked()
+            with self._lock:
+                state, _ = self._resolve_locked(time.time())
+            self._emit_led_if_needed(state, "preview ended", force=True)
+
+    def preview(self, data: dict) -> dict:
+        duration = data.get("durationSec", 6)
+        if type(duration) not in (float, int) or not math.isfinite(duration):
+            raise ValueError("durationSec must be a finite number")
+        duration = max(1, min(15, duration))  # The LED driver accepts 1–15 seconds.
+        style = data.get("style", {k: v for k, v in data.items() if k != "durationSec"})
+        if not isinstance(style, dict):
+            raise ValueError("style must be a JSON object")
+        with self._led_lock:
+            if self._preview_timer:
+                self._cancel_preview_locked()
+            write_json_file(PREVIEW_PATH, style)
+            try:
+                result = subprocess.run([LED_BIN, "--preview-json", PREVIEW_PATH, f"{duration:g}"], env=LED_ENV,
+                                        capture_output=True, text=True, timeout=duration + 3, check=True)
+            except (OSError, subprocess.SubprocessError):
+                self._cancel_preview_locked()
+                raise
+            # The launcher exits before its detached --preview-daemon reads the path.
+            time.sleep(0.2)
+            self._preview_timer = threading.Timer(duration, self._finish_preview)
+            self._preview_timer.daemon = True
+            self._preview_timer.start()
+            return {"ok": True, "durationSec": duration, "out": result.stdout.strip()}
 
     def enqueue_action(self, action: str) -> dict:
         act = (action or "").strip()
         if not act:
             return {"ok": False, "error": "empty action"}
+        with self._lock:
+            if not web_keys_enabled(self._config):
+                return {"ok": True, "ignored": True}
         with self._action_cond:
             item = {
                 "id": self._next_action_id,
@@ -264,6 +428,8 @@ class StateHub:
         timeout_sec = max(0.0, min(20.0, timeout_sec))
         deadline = time.monotonic() + timeout_sec
         with self._action_cond:
+            if since_id >= self._next_action_id:
+                since_id = 0  # An extension can outlive a restarted hub.
             while True:
                 pending = [a for a in self._actions if a["id"] > since_id]
                 if pending:
@@ -274,10 +440,24 @@ class StateHub:
                     return {"ok": True, "actions": [], "lastId": cur_last}
                 self._action_cond.wait(timeout=rem)
 
-    def snapshot(self) -> dict:
-        now = time.time()
+    def _refresh_hardware(self) -> None:
+        try:
+            res = subprocess.run([LED_BIN, "--status"], capture_output=True, text=True, timeout=2, check=True)
+            hardware = json.loads(res.stdout)
+            if not isinstance(hardware, dict):
+                raise ValueError("invalid --status response")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            hardware = {"connected": None, "error": str(exc)}
         with self._lock:
-            resolved, winner = self._resolve_locked(now)
+            self._hardware = hardware
+            self._hardware_due = time.monotonic() + 4
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            if time.monotonic() >= self._hardware_due:
+                self._hardware_due = float("inf")
+                threading.Thread(target=self._refresh_hardware, daemon=True).start()
+            resolved, winner = self._resolve_locked(time.time())
             return {
                 "ok": True,
                 "ledBin": LED_BIN,
@@ -285,17 +465,18 @@ class StateHub:
                 "winner": winner,
                 "lastEmitted": self._last_emitted,
                 "daemonAlive": is_led_daemon_alive(),
+                "hardware": self._hardware,
+                "hubConfig": self._config,
                 "sources": dict(self._sources),
                 "webFocus": dict(self._web_focus),
             }
 
     def expiry_tick(self) -> None:
-        now = time.time()
-        with self._lock:
-            prev_last = self._last_emitted
-            resolved, winner = self._resolve_locked(now)
-        if prev_last and resolved != prev_last:
-            self._emit_led_if_needed(resolved, reason=f"ttl_resolve({winner or 'none'})")
+        with self._led_lock:
+            with self._lock:
+                resolved, winner = self._resolve_locked(time.time())
+            if self._last_emitted and resolved != self._last_emitted:
+                self._emit_led_if_needed(resolved, reason=f"ttl_resolve({winner or 'none'})")
 
 
 def parse_codex_record(obj: dict) -> tuple[str, str] | None:
@@ -306,8 +487,8 @@ def parse_codex_record(obj: dict) -> tuple[str, str] | None:
     ptype = payload.get("type")
 
     if rec_type == "event_msg":
-        if ptype == "task_started":
-            return ("running", "codex:task_started")
+        if ptype in ("task_started", "function_call", "custom_tool_call"):
+            return ("running", f"codex:{ptype}")
         if ptype in ("exec_approval_request", "apply_patch_approval_request"):
             return ("confirm", f"codex:{ptype}")
         if ptype in ("turn_aborted", "error"):
@@ -318,7 +499,9 @@ def parse_codex_record(obj: dict) -> tuple[str, str] | None:
                 return ("confirm", "codex:task_complete_confirm")
             return ("success", "codex:task_complete")
     elif rec_type == "response_item":
-        if ptype in ("reasoning", "function_call", "custom_tool_call"):
+        if ptype == "reasoning":
+            return ("thinking", "codex:reasoning")
+        if ptype in ("function_call", "custom_tool_call"):
             return ("running", f"codex:{ptype}")
     return None
 
@@ -429,18 +612,14 @@ def make_handler(hub: StateHub):
             self.wfile.write(raw)
 
         def _read_json(self) -> dict:
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                length = 0
+            length = int(self.headers.get("Content-Length", "0"))
             if length <= 0 or length > 1_048_576:
-                return {}
-            body = self.rfile.read(length)
-            try:
-                obj = json.loads(body.decode("utf-8", errors="ignore"))
-                return obj if isinstance(obj, dict) else {}
-            except Exception:
-                return {}
+                self.close_connection = True
+                raise ValueError("expected a JSON body of at most 1 MiB")
+            obj = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("expected a JSON object")
+            return obj
 
         def do_OPTIONS(self):
             self.send_response(204)
@@ -454,6 +633,18 @@ def make_handler(hub: StateHub):
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/health":
                 self._send_json(200, hub.snapshot())
+                return
+            if parsed.path == "/hub-config":
+                self._send_json(200, hub.hub_config())
+                return
+            if parsed.path in ("/led-config", "/rules"):
+                path = LED_CONFIG_PATH if parsed.path == "/led-config" else RULES_PATH
+                try:
+                    config = read_json_file(path)
+                except (OSError, ValueError) as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, config)
                 return
             if parsed.path == "/poll":
                 qs = urllib.parse.parse_qs(parsed.query)
@@ -470,10 +661,35 @@ def make_handler(hub: StateHub):
             self._send_json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self):
-            parsed = urllib.parse.urlparse(self.path)
-            data = self._read_json()
+            try:
+                self._post(urllib.parse.urlparse(self.path).path, self._read_json())
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
 
-            if parsed.path == "/state":
+        def _post(self, path: str, data: dict) -> None:
+            if path == "/hub-config":
+                self._send_json(200, hub.update_hub_config(data))
+                return
+            if path == "/led-config":
+                self._send_json(200, hub.save_led_config(data))
+                return
+            if path == "/rules":
+                write_json_file(RULES_PATH, data)
+                self._send_json(200, data)
+                return
+            if path == "/preview":
+                self._send_json(200, hub.preview(data))
+                return
+            if path == "/force-state":
+                state = str(data.get("state") or "").strip().lower()
+                if state not in VALID_STATES:
+                    raise ValueError("invalid or missing state")
+                res = hub.report_state("manual", state, "force-state", clear_all=state == "idle")
+                self._send_json(200, res)
+                return
+            if path == "/state":
                 source = str(data.get("source") or "unknown")
                 state = str(data.get("state") or "idle")
                 detail = str(data.get("detail") or "")
@@ -488,7 +704,7 @@ def make_handler(hub: StateHub):
                 self._send_json(200 if res.get("ok") else 400, res)
                 return
 
-            if parsed.path == "/focus":
+            if path == "/focus":
                 focus = hub.set_focus(
                     active=bool(data.get("active")),
                     site=str(data.get("site") or ""),
@@ -498,7 +714,7 @@ def make_handler(hub: StateHub):
                 self._send_json(200, {"ok": True, "webFocus": focus})
                 return
 
-            if parsed.path == "/web-action":
+            if path == "/web-action":
                 action = str(data.get("action") or "")
                 res = hub.enqueue_action(action)
                 self._send_json(200 if res.get("ok") else 400, res)

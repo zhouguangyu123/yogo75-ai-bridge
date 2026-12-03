@@ -8,28 +8,14 @@ import subprocess
 import sys
 import urllib.request
 
-def resolve_led_bin() -> str:
-    candidates = [
-        os.environ.get("YOGO_LED_BIN", ""),
-        os.path.expanduser("~/.local/bin/yogo-led"),
-        "/usr/local/bin/yogo-led",
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "yogo-led"),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "yogo-led"),
-    ]
-    for c in candidates:
-        if c and os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
-    return os.path.expanduser("~/.local/bin/yogo-led")
-
-
-LED_BIN = resolve_led_bin()
-HUB_STATE_URL = os.environ.get("YOGO_HUB_URL", "http://127.0.0.1:17575") + "/state"
+LED_BIN = os.environ.get("YOGO_LED_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "yogo-led"))
+HUB_STATE_URL = os.environ.get("YOGO_HUB_URL", "http://127.0.0.1:17575").rstrip("/") + "/state"
 LOGS_DIR = os.path.expanduser("~/Library/Logs")
 STATE_FILE = os.path.join(LOGS_DIR, "YogoLED.state")
 PID_FILE = os.path.join(LOGS_DIR, "YogoLED.pid")
 LOG_FILE = os.path.join(LOGS_DIR, "YogoLED.log")
 
-ANIMATED_STATES = {"running", "confirm", "error"}
+ANIMATED_STATES = {"thinking", "running", "confirm", "error"}
 ERROR_REASONS = {"ERROR", "MAX_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"}
 
 CONFIRM_PHRASES = (
@@ -143,12 +129,9 @@ def emit_led(state: str, event: str) -> None:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=0.35) as resp:
+        with urllib.request.urlopen(req, timeout=4) as resp:
             if resp.status == 200:
                 body = resp.read().decode("utf-8", errors="ignore").strip()
-                os.makedirs(LOGS_DIR, exist_ok=True)
-                with open(STATE_FILE, "w", encoding="utf-8") as fh:
-                    fh.write(state)
                 log_line(f"event={event} state={state} via=hub out={body[:180]}")
                 return
     except Exception:
@@ -189,16 +172,10 @@ def main() -> None:
     out = {}
 
     if event in ("SessionStart", "PreInvocation"):
-        emit_led("running", event)
+        emit_led("thinking", event)
         out = {}
     elif event == "PreToolUse":
-        tool_call = payload.get("toolCall") or {}
-        tool_name = tool_call.get("name", "")
-        args = tool_call.get("args") or {}
-        artifact_meta = args.get("ArtifactMetadata") or {}
-        needs_confirm = (tool_name == "ask_question") or bool(artifact_meta.get("RequestFeedback"))
-        state = "confirm" if needs_confirm else "running"
-        emit_led(state, f"PreToolUse:{tool_name}")
+        emit_led("running", event)
         out = {"decision": "allow"}
     elif event == "PostToolUse":
         err = (payload.get("error") or "").strip()

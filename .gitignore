@@ -1,9 +1,11 @@
 .DS_Store
 build/
 *.app/
-yogo-led
+/yogo-led
 promo/*.mp4
 promo/frames/
 promo/render_promo
+promo/render_promo_9x16
+promo/render_promo_v2
 *.log
 cmd.json

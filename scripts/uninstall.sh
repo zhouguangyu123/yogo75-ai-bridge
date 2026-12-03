@@ -1,40 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_NAME="YogoAIBridge"
-APP_BUNDLE="/Applications/${APP_NAME}.app"
-BIN_PATH="${HOME}/.local/bin/yogo-led"
-SUPPORT_DIR="${HOME}/Library/Application Support/YogoAIBridge"
-PID_FILE="${HOME}/Library/Logs/YogoLED.pid"
+SUPPORT_DIR="$HOME/Library/Application Support/YogoAIBridge"
+bin="$HOME/.local/bin/yogo-led"
+label="io.github.zhouguangyu123.yogo75.hub"
+service="gui/$(id -u)/$label"
+case "${1:-}" in
+  ''|--purge) ;;
+  *) echo "Usage: $0 [--purge]" >&2; exit 2 ;;
+esac
+if launchctl print "$service" >/dev/null 2>&1; then
+  launchctl bootout "$service"
+fi
+rm -f "$HOME/Library/LaunchAgents/$label.plist"
+for app in Yogo75Control YogoAIBridge; do
+  pkill -x -u "$(id -u)" "$app" 2>/dev/null || true
+  rm -rf "/Applications/$app.app"
+done
 
-echo "==> 停止后台点阵守护进程与菜单栏程序..."
-if [ -f "${PID_FILE}" ]; then
-  PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
-  if [ -n "${PID}" ] && kill -0 "${PID}" 2>/dev/null; then
-    kill "${PID}" 2>/dev/null || true
-    sleep 0.3
+pidfile="$HOME/Library/Logs/YogoLED.pid"
+if [[ -f "$pidfile" ]]; then
+  pid="$(cat "$pidfile")"
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+    command_path="$(ps -p "$pid" -o comm= || true)"
+    if [[ "$command_path" == "$bin" || "$command_path" == "$SUPPORT_DIR/yogo-led" ]]; then
+      kill "$pid" 2>/dev/null || true
+    fi
   fi
-  rm -f "${PID_FILE}"
+  rm -f "$pidfile"
 fi
-
-pkill -x "${APP_NAME}" 2>/dev/null || true
-sleep 0.3
-
-if [ -d "${APP_BUNDLE}" ]; then
-  rm -rf "${APP_BUNDLE}"
-  echo "    已删除 ${APP_BUNDLE}"
-fi
-
-if [ -f "${BIN_PATH}" ]; then
-  rm -f "${BIN_PATH}"
-  echo "    已删除 ${BIN_PATH}"
-fi
-
-if [ "${1:-}" = "--purge" ] && [ -d "${SUPPORT_DIR}" ]; then
-  rm -rf "${SUPPORT_DIR}"
-  echo "    已删除配置目录 ${SUPPORT_DIR}"
+rm -f "$bin" "$SUPPORT_DIR/yogo-led" "$SUPPORT_DIR/yogo-ai-hub.py" \
+  "$SUPPORT_DIR/antigravity-led-hook.py" "$SUPPORT_DIR/claude-led-hook.py"
+rm -rf "$SUPPORT_DIR/browser-extension"
+if [[ "${1:-}" == --purge ]]; then
+  rm -rf "$SUPPORT_DIR"
 else
-  echo "    配置目录已保留: ${SUPPORT_DIR}（如需一并删除请加 --purge 参数）"
+  echo "Kept configuration in $SUPPORT_DIR"
 fi
-
-echo "==> 卸载完成。如不再需要，可在系统设置「辅助功能 / 输入监控」中移除 YogoAIBridge，并清理 ~/.gemini/config/hooks.json。"
+echo "Remove the unpacked browser extension and any hook entries you added in Antigravity or Claude Code."

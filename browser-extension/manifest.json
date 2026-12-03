@@ -1,16 +1,35 @@
 {
   "manifest_version": 3,
   "name": "YOGO 75 PRO AI Bridge",
-  "version": "1.3.0",
-  "description": "Sync Web Gemini / ChatGPT generating state to ATK YOGO 75 PRO 6x6 LED matrix and bind side keys for voice & smart send/stop.",
+  "version": "2.0.0",
+  "description": "Show AI thinking and generation on the YOGO 75 PRO LED matrix and use its side keys for voice, send, and stop.",
   "permissions": [
-    "tabs"
+    "tabs",
+    "scripting"
   ],
   "host_permissions": [
     "https://gemini.google.com/*",
     "https://chatgpt.com/*",
     "https://chat.openai.com/*",
+    "https://claude.ai/*",
+    "https://chat.deepseek.com/*",
+    "https://kimi.com/*",
+    "https://kimi.moonshot.cn/*",
+    "https://www.doubao.com/*",
+    "https://doubao.com/*",
+    "https://www.perplexity.ai/*",
+    "https://perplexity.ai/*",
+    "https://grok.com/*",
+    "https://aistudio.google.com/*",
+    "https://tongyi.aliyun.com/*",
+    "https://www.qianwen.com/*",
+    "https://qianwen.com/*",
+    "https://yuanbao.tencent.com/*",
     "http://127.0.0.1:17575/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -20,7 +39,21 @@
       "matches": [
         "https://gemini.google.com/*",
         "https://chatgpt.com/*",
-        "https://chat.openai.com/*"
+        "https://chat.openai.com/*",
+        "https://claude.ai/*",
+        "https://chat.deepseek.com/*",
+        "https://kimi.com/*",
+        "https://kimi.moonshot.cn/*",
+        "https://www.doubao.com/*",
+        "https://doubao.com/*",
+        "https://www.perplexity.ai/*",
+        "https://perplexity.ai/*",
+        "https://grok.com/*",
+        "https://aistudio.google.com/*",
+        "https://tongyi.aliyun.com/*",
+        "https://www.qianwen.com/*",
+        "https://qianwen.com/*",
+        "https://yuanbao.tencent.com/*"
       ],
       "js": [
         "content.js"

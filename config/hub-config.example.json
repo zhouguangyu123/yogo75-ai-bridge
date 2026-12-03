@@ -1,0 +1,27 @@
+{
+  "uiLanguage": "zh",
+  "linkageMode": "smart",
+  "webSideKeysEnabled": true,
+  "axProbeEnabled": true,
+  "enabledDesktopSources": {
+    "antigravity": true,
+    "codex": true,
+    "claude-code": true,
+    "desktop-ai": true
+  },
+  "enabledWebSites": {
+    "gemini": true,
+    "glic": true,
+    "chatgpt": true,
+    "claude": true,
+    "deepseek": true,
+    "kimi": true,
+    "doubao": true,
+    "perplexity": true,
+    "grok": true,
+    "aistudio": true,
+    "qianwen": true,
+    "yuanbao": true
+  },
+  "customWebDomains": []
+}
