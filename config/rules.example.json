@@ -116,5 +116,9 @@
   "closeMenuAfterSelect": {
     "antigravity": false,
     "codex": false
-  }
+  },
+  "webBrowserBundleIDs": [
+    "com.google.Chrome",
+    "com.citrolabs.ego.lite"
+  ]
 }
