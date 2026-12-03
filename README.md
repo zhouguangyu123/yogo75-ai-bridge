@@ -90,6 +90,17 @@ cd yogo75-ai-bridge
 ```
 > 若 Antigravity 不展开 `~`，请填入 `/Users/<你的用户名>/Library/Application Support/YogoAIBridge/antigravity-led-hook.py`。
 
+### 第四步（可选扩展）：接入桌面 Codex 与网页 Gemini / ChatGPT（Chrome & Ego Lite）
+
+1. **启动统一本地状态总线（含 Codex 会话自动监听）**：
+   ```bash
+   python3 hub/yogo-ai-hub.py
+   ```
+   监听 `http://127.0.0.1:17575`，自动增量读取 `~/.codex/sessions/*/*/*/*.jsonl` 同步桌面/CLI Codex 状态，并与 Antigravity Hook 按优先级仲裁点阵屏；未运行状态总线时 Antigravity Hook 会自动退回直连 `yogo-led`。
+2. **加载网页版扩展（Chrome 与 Ego Lite 通用）**：
+   - 打开 `chrome://extensions` → 开启右上角 **开发者模式** → 点击 **加载已解压的扩展程序** → 选择仓库中的 [`browser-extension/`](browser-extension/) 目录。
+   - 访问 [Gemini](https://gemini.google.com) 或 [ChatGPT](https://chatgpt.com)：点阵屏自动随生成状态联动（蓝星运行 / 绿灯完成 / 红叉报错）；在 AI 标签页下按键盘右侧**上键**触发语音、**下键**触发智能发停（切回普通网页瞬间还原显示桌面与一键锁屏；网页下旋钮保持系统音量）。
+
 ---
 
 ## 自定义配置（免重编，热生效）
@@ -125,6 +136,14 @@ yogo75-ai-bridge/
 │   └── yogo-led/main.swift       # 原生 HID 6×6 点阵控制与后台呼吸守护进程
 ├── hooks/
 │   └── antigravity-led-hook.py   # Antigravity Hooks 状态转发脚本
+├── hub/
+│   └── yogo-ai-hub.py            # 本地统一状态总线 + Codex 会话监听服务 (:17575)
+├── browser-extension/            # Chrome / Ego Lite MV3 扩展（网页 Gemini & ChatGPT）
+│   ├── manifest.json
+│   ├── background.js
+│   ├── content.js
+│   ├── popup.html
+│   └── popup.js
 ├── config/
 │   ├── rules.example.json        # 快捷键与 AX 识别规则模板
 │   └── led-config.example.json   # 点阵屏动画帧率与回切延时配置
@@ -142,7 +161,8 @@ yogo75-ai-bridge/
 
 ## 更新日志
 
-- **v1.2.1 (2026-12-02)**：修复旋钮单格双跳（幂等 `AXValue` 优先 + `10ms` 轮询，禁止与 `ArrowKey` 叠加）；放开 `findReasoningSliderFast` 多窗口扫描消除首次 `~1.2s` 回退；`rotaryDebounceMs` 设为 `95ms`。
+- **v1.3.0 (2026-12-03)**：新增统一本地状态总线 `yogo-ai-hub.py`（自动监听桌面 Codex JSONL）+ Chrome/Ego Lite 通用 MV3 扩展，接入网页 Gemini 与 ChatGPT 点阵灯效及侧键语音/发停。
+- **v1.2.1 (2026-12-02)**：修复旋钮单格双跳（幂等 `AXValue` 优先 + `10ms` 轮询，禁止与 `ArrowKey` 叠加）；放开 `findReasoningSliderFast` 多窗口扫描消除首次 `~1.2s` 回退；`rotaryDebounceMs` 设为 `95ms`；收紧确认灯 Hook 防误触。
 - **v1.2.0 (2026-12-02)**：缓存活动 `AXSlider` + 轻量反序 DFS，连续拧旋钮 0 次整树扫描（降至 `~20–45ms`）。
 - **v1.1.0 (2026-12-02)**：新增 2.4G 无线接收器支持（`PID=0x11FF`, 32B 拆包 + `--self-test`）、修复纯文本确认黄色 `?` Hook 识别，补充蓝牙 BLE 限制说明。
 - **v1.0.0 (2026-12-02)**：首个开源版本发布（菜单栏旋钮/侧键桥接、`0xFF60` 零 Flash 损耗点阵直驱、协议文档与一键安装脚本）。

@@ -4,6 +4,17 @@
 
 ---
 
+## v1.3.0 (2026-12-03)
+
+### 新增多 AI 工具协同支持（Multi-AI Hub & Browser Extension）
+- **新增统一本地状态总线 [hub/yogo-ai-hub.py](hub/yogo-ai-hub.py)**（`127.0.0.1:17575`）：
+  - 统一聚合 Antigravity、桌面/CLI Codex、网页 Gemini、网页 ChatGPT 的点阵屏状态，按 `error > running > confirm > success` 优先级仲裁（任务运行中不被后台空闲页面覆盖）。
+  - 内置 `CodexWatcher` 增量监听 `~/.codex/sessions/*/*/*/*.jsonl`（启动对齐 EOF 不误报历史、零干扰 Codex 自身 `notify` 配置）。
+- **新增 Chromium MV3 浏览器扩展 [browser-extension/](browser-extension/)**：同时支持 **Google Chrome** 与 **Ego Lite**，在 `gemini.google.com` 与 `chatgpt.com` / `chat.openai.com` 下用 `MutationObserver` 实时同步生成/完成/报错灯效，并支持侧键触发网页语音输入与智能发/停。
+- **升级 `YogoAIBridge` 与 Hook**：[Sources/YogoAIBridge/main.swift](Sources/YogoAIBridge/main.swift) 在 Chrome / Ego Lite 激活 AI 标签页时自动将侧键路由至 `/web-action`（网页下旋钮保持原生音量调节，普通网页保持显示桌面/锁屏）；[hooks/antigravity-led-hook.py](hooks/antigravity-led-hook.py) 优先上报状态总线并保留直连 `yogo-led` 降级兜底。
+
+---
+
 ## v1.2.1 (2026-12-02)
 
 ### 修复（Bug Fixes）
