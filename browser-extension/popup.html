@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      width: 260px;
+      margin: 0;
+      padding: 12px;
+      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      background: #12151c;
+      color: #e8edf5;
+      font-size: 13px;
+    }
+    h1 {
+      font-size: 14px;
+      margin: 0 0 10px 0;
+      color: #8bb9ff;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .label { color: #96a0b5; }
+    .val { font-weight: 600; }
+    .ok { color: #5ce68a; }
+    .bad { color: #ff6b6b; }
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    button {
+      flex: 1;
+      padding: 6px 8px;
+      border: 1px solid #2b3344;
+      border-radius: 6px;
+      background: #1d2330;
+      color: #e8edf5;
+      cursor: pointer;
+    }
+    button:hover { background: #293246; }
+    #msg {
+      margin-top: 8px;
+      font-size: 11px;
+      color: #96a0b5;
+      min-height: 14px;
+    }
+  </style>
+</head>
+<body>
+  <h1>YOGO 75 PRO AI Bridge</h1>
+  <div class="row"><span class="label">本地状态总线</span><span id="hub" class="val">检查中...</span></div>
+  <div class="row"><span class="label">当前标签页</span><span id="site" class="val">-</span></div>
+  <div class="row"><span class="label">点阵屏状态</span><span id="led" class="val">-</span></div>
+  <div class="actions">
+    <button id="btnVoice">测试语音键</button>
+    <button id="btnSend">测试发/停键</button>
+  </div>
+  <div id="msg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
